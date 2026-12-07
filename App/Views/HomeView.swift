@@ -307,7 +307,7 @@ struct QuickCard: View {
             .foregroundStyle(.white)
             .padding(12)
             .frame(maxWidth: .infinity, minHeight: 120, alignment: .leading)
-            .background(
+            .background {
                 ZStack {
                     LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
                     LinearGradient(colors: [.white.opacity(0.25), .clear], startPoint: .top, endPoint: .center)
@@ -315,9 +315,8 @@ struct QuickCard: View {
                         .font(.system(size: 70, weight: .black))
                         .foregroundStyle(.white.opacity(0.1))
                         .offset(x: 34, y: 26)
-                },
-                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-            )
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
             .shadow(color: (colors.first ?? .clear).opacity(0.35), radius: 12, y: 6)
         }

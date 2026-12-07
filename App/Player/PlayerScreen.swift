@@ -168,33 +168,71 @@ final class PlayerModel: ObservableObject {
         if tick % 10 == 0 { saveNow() }
     }
 
+    /// Jeitos de o player se identificar ao servidor (alguns paineis so aceitam certos players).
+    private static let agents: [String?] = [
+        nil,
+        "VLC/3.0.20 LibVLC/3.0.20",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+    ]
+    private var loadToken = UUID()
+    private var watchdog: Task<Void, Never>?
+    @Published var attemptInfo: String?
+
     func load(_ url: URL, peakBitRate: Double, resumeAt: Double? = nil) {
         saveNow()
         failed = nil
-        buffering = true
         ended = false
         resumedFrom = nil
         current = 0
         duration = 0
-        bag.removeAll()
         try? AVAudioSession.sharedInstance().setActive(true)
+        loadToken = UUID()
+        attempt(url, index: 0, peakBitRate: peakBitRate, resumeAt: resumeAt, token: loadToken, lastError: nil)
+    }
 
-        let item = AVPlayerItem(url: url)
+    private func attempt(_ url: URL, index: Int, peakBitRate: Double, resumeAt: Double?, token: UUID, lastError: String?) {
+        guard token == loadToken else { return }
+        bag.removeAll()
+        watchdog?.cancel()
+        guard index < Self.agents.count else {
+            player.replaceCurrentItem(with: nil)
+            buffering = false
+            attemptInfo = nil
+            Task { @MainActor in
+                let reason = await Self.probe(url)
+                guard token == self.loadToken else { return }
+                self.failed = Self.explain(probe: reason, playerError: lastError, url: url)
+            }
+            return
+        }
+        buffering = true
+        attemptInfo = index == 0 ? nil : "Tentando outro modo (\(index + 1)/\(Self.agents.count))..."
+
+        var opts: [String: Any] = [:]
+        if let ua = Self.agents[index] { opts["AVURLAssetHTTPHeaderFieldsKey"] = ["User-Agent": ua] }
+        let asset = AVURLAsset(url: url, options: opts)
+        let item = AVPlayerItem(asset: asset)
         item.preferredPeakBitRate = peakBitRate
         item.preferredForwardBufferDuration = 4
+
         item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status in
-                guard let self else { return }
+                guard let self, token == self.loadToken else { return }
                 if status == .failed {
-                    self.buffering = false
-                    self.failed = "Não foi possível reproduzir. O conteúdo pode estar fora do ar ou usar um formato que o iPhone não toca (ex.: .ts, .mkv, .avi)."
-                } else if status == .readyToPlay, let r = resumeAt, self.resumedFrom == nil {
-                    self.resumedFrom = r
-                    self.player.seek(to: CMTime(seconds: r, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .positiveInfinity)
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 6_000_000_000)
-                        withAnimation { self.resumedFrom = nil }
+                    let err = item.error as NSError?
+                    let desc = err.map { "\($0.localizedDescription) (\($0.code))" }
+                    self.attempt(url, index: index + 1, peakBitRate: peakBitRate, resumeAt: resumeAt, token: token, lastError: desc ?? lastError)
+                } else if status == .readyToPlay {
+                    self.watchdog?.cancel()
+                    self.attemptInfo = nil
+                    if let r = resumeAt, self.resumedFrom == nil {
+                        self.resumedFrom = r
+                        self.player.seek(to: CMTime(seconds: r, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .positiveInfinity)
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 6_000_000_000)
+                            withAnimation { self.resumedFrom = nil }
+                        }
                     }
                 }
             }
@@ -208,6 +246,49 @@ final class PlayerModel: ObservableObject {
             .store(in: &bag)
         player.replaceCurrentItem(with: item)
         player.play()
+
+        // Se nao abrir em 12 s, tenta o proximo modo.
+        watchdog = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !Task.isCancelled, token == self.loadToken, item.status != .readyToPlay else { return }
+            self.attempt(url, index: index + 1, peakBitRate: peakBitRate, resumeAt: resumeAt, token: token, lastError: lastError ?? "demorou demais para abrir")
+        }
+    }
+
+    /// Pergunta direto ao servidor o que ele responde para esse link.
+    private static func probe(_ url: URL) async -> String {
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.setValue("bytes=0-2047", forHTTPHeaderField: "Range")
+        req.setValue("VLC/3.0.20 LibVLC/3.0.20", forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let type = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "?"
+            let head = String(data: data.prefix(16), encoding: .utf8) ?? ""
+            return "HTTP \(code) • \(type)\(head.hasPrefix("#EXTM3U") ? " • lista HLS" : "")"
+        } catch {
+            let ns = error as NSError
+            return "sem resposta (\(ns.code))"
+        }
+    }
+
+    private static func explain(probe: String, playerError: String?, url: URL) -> String {
+        let ext = url.pathExtension.lowercased()
+        var msg: String
+        if probe.contains("HTTP 401") || probe.contains("HTTP 403") {
+            msg = "O servidor recusou o vídeo. Pode ser limite de telas (outro aparelho assistindo agora) ou a conta bloqueou este app."
+        } else if probe.contains("HTTP 404") {
+            msg = ext == "m3u8" ? "O servidor não liberou o formato HLS (.m3u8) para esta conta." : "Conteúdo não encontrado no servidor."
+        } else if probe.contains("HTTP 5") {
+            msg = "O servidor está com problema agora. Tente de novo em instantes."
+        } else if ["mkv", "avi", "ts", "flv", "wmv"].contains(ext) || probe.contains("video/mp2t") || probe.contains("x-matroska") {
+            msg = "Formato .\(ext.isEmpty ? "ts" : ext) não é tocado pelo player do iPhone."
+        } else if probe.hasPrefix("sem resposta") {
+            msg = "O servidor não respondeu."
+        } else {
+            msg = "Não foi possível reproduzir este conteúdo."
+        }
+        return msg + "\n\nDetalhes: \(probe)" + (playerError.map { " • \($0)" } ?? "") + " • .\(ext)"
     }
 
     func togglePlay() {
@@ -241,6 +322,8 @@ final class PlayerModel: ObservableObject {
     }
 
     func stop() {
+        loadToken = UUID()
+        watchdog?.cancel()
         saveNow()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -342,12 +425,21 @@ struct PlayerScreen: View {
                     .gesture(sideDrag(height: g.size.height, width: g.size.width))
 
                 if model.buffering && model.failed == nil {
-                    ProgressView().controlSize(.large).tint(.white).allowsHitTesting(false)
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.large).tint(.white)
+                        if let a = model.attemptInfo {
+                            Text(a).font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.85))
+                        }
+                    }
+                    .allowsHitTesting(false)
                 }
                 if let f = model.failed {
-                    VStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).foregroundStyle(.yellow)
-                        Text(f).font(.footnote).multilineTextAlignment(.center).padding(.horizontal, 24)
+                    ScrollView {
+                        VStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill").font(.title).foregroundStyle(.yellow)
+                            Text(f).font(.caption).multilineTextAlignment(.center).padding(.horizontal, 24)
+                        }
+                        .padding(.top, 50)
                     }
                     .foregroundStyle(.white)
                     .allowsHitTesting(false)

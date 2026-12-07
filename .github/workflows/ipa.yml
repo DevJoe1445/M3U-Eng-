@@ -1,0 +1,82 @@
+name: Gerar IPA (sem assinatura)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ipa
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Versao do Xcode
+        run: xcodebuild -version
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Gerar projeto
+        run: xcodegen generate
+
+      - name: Compilar (sem assinatura)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project DiamondTV.xcodeproj \
+            -scheme DiamondTV \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            build > build.log 2>&1 || { grep -E "error:|BUILD FAILED" build.log | head -80; exit 1; }
+          tail -3 build.log
+
+      - name: Empacotar IPA
+        run: |
+          APP=build/Build/Products/Release-iphoneos/DiamondTV.app
+          test -d "$APP"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry DiamondTV.ipa Payload
+          ls -lh DiamondTV.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DiamondTV-ipa
+          path: DiamondTV.ipa
+
+      - name: Publicar na Release "ipa-latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete ipa-latest --yes --cleanup-tag || true
+          gh release delete build-log --yes --cleanup-tag || true
+          gh release create ipa-latest DiamondTV.ipa \
+            --target "${{ github.sha }}" \
+            --title "Diamond TV - build ${{ github.run_number }}" \
+            --notes "IPA sem assinatura para instalar por sideload (Sideloadly/AltStore). Build ${{ github.run_number }} - commit ${{ github.sha }}."
+
+      - name: Publicar log do erro
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -f build.log || echo "sem build.log" > build.log
+          grep -E "error:" build.log | head -40 | sed 's/^/::error::/' || true
+          gh release delete build-log --yes --cleanup-tag || true
+          gh release create build-log build.log --prerelease \
+            --target "${{ github.sha }}" \
+            --title "Log do ultimo build com erro" \
+            --notes "Build ${{ github.run_number }} falhou."

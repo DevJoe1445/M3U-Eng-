@@ -1,0 +1,9 @@
+*.xcodeproj/
+App/Info.plist
+build/
+DerivedData/
+Payload/
+*.ipa
+IPA/
+.DS_Store
+xcuserdata/

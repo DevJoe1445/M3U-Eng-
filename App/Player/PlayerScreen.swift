@@ -1,26 +1,106 @@
 import SwiftUI
 import AVKit
 import Combine
+import MediaPlayer
 
-/// Player embutido (AVPlayerViewController) com tela cheia, PiP e AirPlay.
-struct VideoPlayerView: UIViewControllerRepresentable {
-    let player: AVPlayer
+// MARK: orientacao (tela cheia gira sozinho)
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let vc = AVPlayerViewController()
-        vc.player = player
-        vc.allowsPictureInPicturePlayback = true
-        vc.canStartPictureInPictureAutomaticallyFromInline = true
-        vc.entersFullScreenWhenPlaybackBegins = false
-        vc.exitsFullScreenWhenPlaybackEnds = true
-        vc.videoGravity = .resizeAspect
-        return vc
-    }
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    static var orientationMask: UIInterfaceOrientationMask =
+        UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
 
-    func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
-        if vc.player !== player { vc.player = player }
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        Self.orientationMask
     }
 }
+
+enum Orientation {
+    private static var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
+    static func landscape() { apply(mask: .landscape, to: .landscapeRight) }
+    static func portrait() { apply(mask: isPad ? .all : .portrait, to: .portrait) }
+
+    private static func apply(mask: UIInterfaceOrientationMask, to target: UIInterfaceOrientationMask) {
+        AppDelegate.orientationMask = mask
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        for scene in scenes {
+            for w in scene.windows {
+                w.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                var vc = w.rootViewController?.presentedViewController
+                while let v = vc {
+                    v.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    vc = v.presentedViewController
+                }
+            }
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+        }
+    }
+}
+
+// MARK: volume do sistema (arrastar no lado direito)
+
+final class SystemVolume {
+    static let shared = SystemVolume()
+    weak var view: MPVolumeView?
+
+    private var slider: UISlider? { view?.subviews.compactMap { $0 as? UISlider }.first }
+
+    var current: Float {
+        if let s = slider { return s.value }
+        return AVAudioSession.sharedInstance().outputVolume
+    }
+
+    func set(_ value: Float) {
+        let v = max(0, min(1, value))
+        slider?.value = v
+        slider?.sendActions(for: .valueChanged)
+    }
+}
+
+/// MPVolumeView invisivel: permite mudar o volume e esconde o aviso de volume do iOS.
+struct HiddenVolumeView: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView {
+        let v = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 10, height: 10))
+        v.alpha = 0.001
+        v.isUserInteractionEnabled = false
+        SystemVolume.shared.view = v
+        return v
+    }
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
+}
+
+// MARK: camada de video
+
+struct PlayerLayerView: UIViewRepresentable {
+    let model: PlayerModel
+    var fill: Bool
+
+    final class LayerView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+
+    func makeUIView(context: Context) -> LayerView {
+        let v = LayerView()
+        v.backgroundColor = .black
+        v.playerLayer.player = model.player
+        v.playerLayer.videoGravity = .resizeAspect
+        model.attach(layer: v.playerLayer)
+        return v
+    }
+
+    func updateUIView(_ v: LayerView, context: Context) {
+        let g: AVLayerVideoGravity = fill ? .resizeAspectFill : .resizeAspect
+        if v.playerLayer.videoGravity != g {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.25)
+            v.playerLayer.videoGravity = g
+            CATransaction.commit()
+        }
+    }
+}
+
+// MARK: modelo do player
 
 @MainActor
 final class PlayerModel: ObservableObject {
@@ -29,10 +109,64 @@ final class PlayerModel: ObservableObject {
     @Published var buffering = true
     @Published var resumedFrom: Double?
     @Published var ended = false
+    @Published var isPlaying = false
+    @Published var current: Double = 0
+    @Published var duration: Double = 0
+    @Published var pipPossible = false
+    @Published var pipActive = false
+
+    var isLive: Bool { !(duration.isFinite && duration > 0) }
+
     private var bag = Set<AnyCancellable>()
+    private var pipBag = Set<AnyCancellable>()
     private var timeObserver: Any?
+    private var tick = 0
+    private var pip: AVPictureInPictureController?
     /// Chamado a cada ~5 s e ao fechar: (posicao, duracao).
     var onProgress: ((Double, Double) -> Void)?
+
+    init() {
+        player.publisher(for: \.timeControlStatus)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] s in
+                self?.isPlaying = (s == .playing)
+                self?.buffering = (s == .waitingToPlayAtSpecifiedRate)
+            }
+            .store(in: &pipBag)
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.onTick() }
+        }
+    }
+
+    func attach(layer: AVPlayerLayer) {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        let c = AVPictureInPictureController(playerLayer: layer)
+        c?.canStartPictureInPictureAutomaticallyFromInline = true
+        pip = c
+        c?.publisher(for: \.isPictureInPicturePossible)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] v in self?.pipPossible = v }
+            .store(in: &pipBag)
+        c?.publisher(for: \.isPictureInPictureActive)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] v in self?.pipActive = v }
+            .store(in: &pipBag)
+    }
+
+    func togglePiP() {
+        guard let pip else { return }
+        if pip.isPictureInPictureActive { pip.stopPictureInPicture() } else { pip.startPictureInPicture() }
+    }
+
+    private func onTick() {
+        guard let item = player.currentItem else { return }
+        let c = item.currentTime().seconds
+        let d = item.duration.seconds
+        if c.isFinite { current = c }
+        duration = (d.isFinite && d > 0) ? d : 0
+        tick += 1
+        if tick % 10 == 0 { saveNow() }
+    }
 
     func load(_ url: URL, peakBitRate: Double, resumeAt: Double? = nil) {
         saveNow()
@@ -40,8 +174,10 @@ final class PlayerModel: ObservableObject {
         buffering = true
         ended = false
         resumedFrom = nil
+        current = 0
+        duration = 0
         bag.removeAll()
-        if let o = timeObserver { player.removeTimeObserver(o); timeObserver = nil }
+        try? AVAudioSession.sharedInstance().setActive(true)
 
         let item = AVPlayerItem(url: url)
         item.preferredPeakBitRate = peakBitRate
@@ -57,7 +193,7 @@ final class PlayerModel: ObservableObject {
                     self.resumedFrom = r
                     self.player.seek(to: CMTime(seconds: r, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .positiveInfinity)
                     Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        try? await Task.sleep(nanoseconds: 6_000_000_000)
                         withAnimation { self.resumedFrom = nil }
                     }
                 }
@@ -70,19 +206,30 @@ final class PlayerModel: ObservableObject {
                 self?.ended = true
             }
             .store(in: &bag)
-        player.publisher(for: \.timeControlStatus)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] s in self?.buffering = (s == .waitingToPlayAtSpecifiedRate) }
-            .store(in: &bag)
-        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 1), queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.saveNow() }
-        }
         player.replaceCurrentItem(with: item)
         player.play()
     }
 
+    func togglePlay() {
+        if player.timeControlStatus == .paused {
+            if ended { seek(to: 0); ended = false }
+            player.play()
+        } else {
+            player.pause()
+            saveNow()
+        }
+    }
+
+    func seek(by delta: Double) { seek(to: current + delta) }
+
+    func seek(to t: Double) {
+        let target = isLive ? t : max(0, min(duration - 1, t))
+        current = target
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
     func restart() {
-        player.seek(to: .zero)
+        seek(to: 0)
         withAnimation { resumedFrom = nil }
     }
 
@@ -95,14 +242,14 @@ final class PlayerModel: ObservableObject {
 
     func stop() {
         saveNow()
-        if let o = timeObserver { player.removeTimeObserver(o); timeObserver = nil }
         player.pause()
         player.replaceCurrentItem(with: nil)
         bag.removeAll()
     }
 }
 
-/// Tela do player: video em cima, informacoes, Agora/Proximo, episodios ou mais canais.
+// MARK: tela do player
+
 struct PlayerScreen: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
@@ -112,13 +259,26 @@ struct PlayerScreen: View {
     @StateObject private var model = PlayerModel()
     @State private var current: MediaItem?
     @State private var episode: Episode?
-    @State private var progressKey: String?
     @State private var title = ""
     @State private var subtitle = ""
     @State private var epg: [EPGEntry] = []
 
+    @State private var isFullscreen = false
+    @State private var fill = false
+    @State private var showControls = true
+    @State private var hideTask: Task<Void, Never>?
+    @State private var scrubbing = false
+    @State private var scrubValue: Double = 0
+
+    // gesto de brilho/volume
+    private enum GestureKind { case brightness, volume }
+    @State private var gestureKind: GestureKind?
+    @State private var gestureStart: Float = 0
+    @State private var gestureValue: Float = 0
+    @State private var originalBrightness: CGFloat = UIScreen.main.brightness
+
     private var item: MediaItem { current ?? request.item }
-    private var isLive: Bool { item.kind == .live }
+    private var isLiveItem: Bool { item.kind == .live }
     private var nextEpisode: Episode? {
         guard let ep = episode, let i = request.queue.firstIndex(where: { $0.id == ep.id }), i + 1 < request.queue.count else { return nil }
         return request.queue[i + 1]
@@ -126,67 +286,229 @@ struct PlayerScreen: View {
 
     var body: some View {
         GeometryReader { geo in
-            let landscape = vSize == .compact
-            ZStack(alignment: .topLeading) {
+            let full = isFullscreen || vSize == .compact
+            ZStack {
                 Theme.bg.ignoresSafeArea()
                 VStack(spacing: 0) {
-                    ZStack {
-                        Color.black
-                        VideoPlayerView(player: model.player)
-                        if model.buffering && model.failed == nil {
-                            ProgressView().controlSize(.large).tint(.white).allowsHitTesting(false)
-                        }
-                        if let f = model.failed {
-                            VStack(spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).foregroundStyle(.yellow)
-                                Text(f).font(.footnote).multilineTextAlignment(.center).padding(.horizontal, 24)
-                            }
-                        }
-                        overlays
-                    }
-                    .frame(height: landscape ? geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom : geo.size.width * 9 / 16)
-                    .ignoresSafeArea(edges: landscape ? .all : [])
-
-                    if !landscape {
-                        details
-                    }
+                    videoArea(full: full, size: geo.size)
+                        .frame(height: full ? geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom : geo.size.width * 9 / 16)
+                    if !full { details }
                 }
-                closeButton
+                .ignoresSafeArea(edges: full ? .all : [])
+                HiddenVolumeView().frame(width: 1, height: 1).opacity(0.01).allowsHitTesting(false)
             }
         }
-        .statusBarHidden(vSize == .compact)
+        .statusBarHidden(isFullscreen || vSize == .compact)
+        .persistentSystemOverlays((isFullscreen || vSize == .compact) ? .hidden : .automatic)
         .onAppear {
+            originalBrightness = UIScreen.main.brightness
             title = request.title
             subtitle = request.subtitle
             episode = request.episode
             start(url: request.url, key: request.progressKey)
+            bumpControls()
             Task { await loadEPG() }
         }
-        .onDisappear { model.stop() }
+        .onDisappear {
+            model.stop()
+            UIScreen.main.brightness = originalBrightness
+            if isFullscreen { Orientation.portrait() }
+        }
         .onChange(of: model.ended) { ended in
-            if ended, let next = nextEpisode {
-                Task {
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    play(next)
+            if ended {
+                showControls = true
+                if let next = nextEpisode {
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        play(next)
+                    }
                 }
             }
         }
-    }
-
-    private func start(url: URL, key: String?) {
-        progressKey = key
-        let saved = key.flatMap { store.progress(for: $0) }
-        let resume = (saved?.resumable == true) ? saved?.position : nil
-        let st = store
-        model.onProgress = { [weak st] pos, dur in
-            guard let key else { return }
-            st?.saveProgress(key: key, position: pos, duration: dur)
+        .onChange(of: model.isPlaying) { playing in
+            if playing { bumpControls() } else { showControls = true; hideTask?.cancel() }
         }
-        model.load(url, peakBitRate: store.quality.peakBitRate, resumeAt: resume)
     }
 
-    /// Avisos em cima do video: "continuando de" e "proximo episodio".
-    @ViewBuilder private var overlays: some View {
+    // MARK: area do video
+
+    private func videoArea(full: Bool, size: CGSize) -> some View {
+        GeometryReader { g in
+            ZStack {
+                Color.black
+                PlayerLayerView(model: model, fill: fill)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleControls() }
+                    .gesture(sideDrag(height: g.size.height, width: g.size.width))
+
+                if model.buffering && model.failed == nil {
+                    ProgressView().controlSize(.large).tint(.white).allowsHitTesting(false)
+                }
+                if let f = model.failed {
+                    VStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).foregroundStyle(.yellow)
+                        Text(f).font(.footnote).multilineTextAlignment(.center).padding(.horizontal, 24)
+                    }
+                    .foregroundStyle(.white)
+                    .allowsHitTesting(false)
+                }
+
+                controls(full: full)
+                    .opacity(showControls ? 1 : 0)
+                    .allowsHitTesting(showControls)
+
+                infoOverlays(full: full)
+                gestureHUD
+            }
+            .clipped()
+        }
+    }
+
+    private func sideDrag(height: CGFloat, width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { v in
+                if gestureKind == nil {
+                    guard abs(v.translation.height) > abs(v.translation.width) else { return }
+                    if v.startLocation.x < width / 2 {
+                        gestureKind = .brightness
+                        gestureStart = Float(UIScreen.main.brightness)
+                    } else {
+                        gestureKind = .volume
+                        gestureStart = SystemVolume.shared.current
+                    }
+                    Haptics.tap()
+                }
+                guard let kind = gestureKind else { return }
+                let delta = Float(-v.translation.height / max(120, height * 0.8))
+                let value = max(0, min(1, gestureStart + delta))
+                gestureValue = value
+                switch kind {
+                case .brightness: UIScreen.main.brightness = CGFloat(value)
+                case .volume: SystemVolume.shared.set(value)
+                }
+            }
+            .onEnded { _ in
+                withAnimation(.easeOut(duration: 0.3).delay(0.5)) { gestureKind = nil }
+            }
+    }
+
+    @ViewBuilder private var gestureHUD: some View {
+        if let kind = gestureKind {
+            let icon: String = {
+                switch kind {
+                case .brightness: return gestureValue < 0.3 ? "sun.min.fill" : "sun.max.fill"
+                case .volume: return gestureValue == 0 ? "speaker.slash.fill" : (gestureValue < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.3.fill")
+                }
+            }()
+            VStack(spacing: 10) {
+                Image(systemName: icon).font(.title2.bold())
+                ZStack(alignment: .bottom) {
+                    Capsule().fill(.white.opacity(0.2)).frame(width: 8, height: 110)
+                    Capsule().fill(Theme.accentGradient).frame(width: 8, height: max(8, 110 * CGFloat(gestureValue)))
+                }
+                Text("\(Int(gestureValue * 100))%").font(.caption.bold().monospacedDigit())
+            }
+            .foregroundStyle(.white)
+            .padding(.vertical, 16).padding(.horizontal, 14)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .frame(maxWidth: .infinity, alignment: kind == .brightness ? .leading : .trailing)
+            .padding(.horizontal, 40)
+            .transition(.opacity)
+            .allowsHitTesting(false)
+        }
+    }
+
+    // MARK: controles proprios
+
+    private func controls(full: Bool) -> some View {
+        let live = isLiveItem || model.isLive
+        return ZStack {
+            LinearGradient(colors: [.black.opacity(0.65), .black.opacity(0.1), .black.opacity(0.1), .black.opacity(0.75)],
+                           startPoint: .top, endPoint: .bottom)
+                .allowsHitTesting(false)
+            VStack(spacing: 0) {
+                // topo: fechar | titulo | airplay, pip
+                HStack(spacing: 12) {
+                    circleButton("chevron.down", size: 36) { close() }
+                    if full {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(title).font(.headline).lineLimit(1)
+                            Text(subtitle).font(.caption).foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                        }
+                    }
+                    Spacer()
+                    AirPlayButton().frame(width: 36, height: 36)
+                    if model.pipPossible {
+                        circleButton(model.pipActive ? "pip.exit" : "pip.enter", size: 36) { model.togglePiP() }
+                    }
+                }
+                Spacer(minLength: 0)
+                // centro: voltar 10 | play | avancar 10
+                HStack(spacing: full ? 64 : 44) {
+                    if !live { circleButton("gobackward.10", size: full ? 54 : 44, font: full ? .title2 : .title3) { model.seek(by: -10); bumpControls() } }
+                    circleButton(model.isPlaying ? "pause.fill" : "play.fill", size: full ? 76 : 60, font: full ? .largeTitle : .title, filled: true) {
+                        model.togglePlay(); bumpControls()
+                    }
+                    if !live { circleButton("goforward.10", size: full ? 54 : 44, font: full ? .title2 : .title3) { model.seek(by: 10); bumpControls() } }
+                }
+                Spacer(minLength: 0)
+                // baixo: tempo/barra ou AO VIVO | ajuste | tela cheia
+                HStack(spacing: 10) {
+                    if live {
+                        HStack(spacing: 5) { Circle().fill(.white).frame(width: 6, height: 6); Text("AO VIVO").font(.caption2.weight(.heavy)) }
+                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .background(Theme.live, in: Capsule())
+                        Spacer()
+                    } else {
+                        Text(formatTime(scrubbing ? scrubValue : model.current)).font(.caption.monospacedDigit())
+                        Slider(value: Binding(get: { scrubbing ? scrubValue : model.current },
+                                              set: { scrubValue = $0 }),
+                               in: 0...max(1, model.duration)) { editing in
+                            if editing {
+                                scrubValue = model.current
+                                scrubbing = true
+                                hideTask?.cancel()
+                            } else {
+                                model.seek(to: scrubValue)
+                                scrubbing = false
+                                bumpControls()
+                            }
+                        }
+                        .tint(Theme.accent)
+                        Text(formatTime(model.duration)).font(.caption.monospacedDigit())
+                    }
+                    circleButton(fill ? "arrow.down.right.and.arrow.up.left.rectangle" : "aspectratio", size: 34, font: .subheadline) {
+                        withAnimation { fill.toggle() }
+                        bumpControls()
+                    }
+                    circleButton(full ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", size: 34, font: .subheadline) {
+                        toggleFullscreen()
+                    }
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, full ? 28 : 12)
+            .padding(.vertical, full ? 18 : 10)
+        }
+        .animation(.easeInOut(duration: 0.25), value: showControls)
+    }
+
+    private func circleButton(_ icon: String, size: CGFloat, font: Font = .system(size: 15, weight: .bold), filled: Bool = false, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            Image(systemName: icon)
+                .font(font.weight(.bold))
+                .frame(width: size, height: size)
+                .background(filled ? AnyShapeStyle(Theme.accentGradient) : AnyShapeStyle(Color.black.opacity(0.35)), in: Circle())
+                .shadow(color: filled ? Theme.accent.opacity(0.6) : .clear, radius: 12)
+        }
+        .buttonStyle(PressableStyle())
+    }
+
+    /// Avisos: "continuando de" e "proximo episodio" (ficam visiveis mesmo sem controles).
+    private func infoOverlays(full: Bool) -> some View {
         VStack {
             Spacer()
             HStack {
@@ -219,32 +541,76 @@ struct PlayerScreen: View {
                     .transition(.scale.combined(with: .opacity))
                 }
             }
-            .padding(12)
-            .padding(.bottom, 44)
+            .padding(.horizontal, full ? 28 : 12)
+            .padding(.bottom, showControls ? (full ? 70 : 54) : 14)
         }
         .foregroundStyle(.white)
         .animation(.spring(), value: model.resumedFrom)
         .animation(.spring(), value: model.ended)
+        .animation(.easeInOut, value: showControls)
     }
 
-    private var closeButton: some View {
-        Button { dismiss() } label: {
-            Image(systemName: "chevron.down")
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(.white)
-                .frame(width: 36, height: 36)
-                .background(.black.opacity(0.45), in: Circle())
+    // MARK: acoes
+
+    private func toggleControls() {
+        if showControls && model.isPlaying {
+            hideTask?.cancel()
+            withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
+        } else {
+            bumpControls()
         }
-        .padding(.leading, 14)
-        .padding(.top, 8)
     }
+
+    /// Mostra os controles e esconde de novo em 3,5 s se o video estiver rodando.
+    private func bumpControls() {
+        withAnimation(.easeInOut(duration: 0.25)) { showControls = true }
+        hideTask?.cancel()
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, model.isPlaying, !scrubbing else { return }
+            withAnimation(.easeInOut(duration: 0.35)) { showControls = false }
+        }
+    }
+
+    private func toggleFullscreen() {
+        if isFullscreen || vSize == .compact {
+            isFullscreen = false
+            Orientation.portrait()
+        } else {
+            isFullscreen = true
+            Orientation.landscape()
+        }
+        bumpControls()
+    }
+
+    private func close() {
+        if isFullscreen || vSize == .compact {
+            isFullscreen = false
+            Orientation.portrait()
+        } else {
+            dismiss()
+        }
+    }
+
+    private func start(url: URL, key: String?) {
+        let saved = key.flatMap { store.progress(for: $0) }
+        let resume = (saved?.resumable == true) ? saved?.position : nil
+        let st = store
+        model.onProgress = { [weak st] pos, dur in
+            guard let key else { return }
+            st?.saveProgress(key: key, position: pos, duration: dur)
+        }
+        model.load(url, peakBitRate: store.quality.peakBitRate, resumeAt: resume)
+    }
+
+    // MARK: detalhes (retrato)
 
     private var details: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 12) {
                     RemoteImage(url: episode?.image ?? item.logo, contentMode: .fill, maxPixel: ImageSize.logo,
-                                monogram: isLive ? item.name : nil, placeholder: isLive ? "tv" : "film")
+                                monogram: isLiveItem ? item.name : nil, placeholder: isLiveItem ? "tv" : "film")
                         .frame(width: 64, height: 48)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     VStack(alignment: .leading, spacing: 3) {
@@ -252,29 +618,20 @@ struct PlayerScreen: View {
                         Text(subtitle).font(.caption).foregroundStyle(Theme.textDim).lineLimit(1)
                     }
                     Spacer()
-                    if isLive {
-                        HStack(spacing: 5) { Circle().fill(Theme.live).frame(width: 7, height: 7); Text("AO VIVO") }
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 10).padding(.vertical, 6)
-                            .overlay(Capsule().stroke(Theme.live.opacity(0.7), lineWidth: 1.2))
-                            .foregroundStyle(Theme.live)
+                    Button {
+                        Haptics.tap()
+                        store.toggleFavorite(item)
+                    } label: {
+                        Image(systemName: store.isFavorite(item) ? "heart.fill" : "heart")
+                            .font(.title3)
+                            .foregroundStyle(store.isFavorite(item) ? .pink : .white)
+                            .frame(width: 44, height: 44)
+                            .background(Theme.card, in: Circle())
                     }
+                    .buttonStyle(PressableStyle())
                 }
 
-                HStack(spacing: 14) {
-                    Spacer()
-                    roundButton(store.isFavorite(item) ? "heart.fill" : "heart") { store.toggleFavorite(item) }
-                    AirPlayButton()
-                        .frame(width: 52, height: 38)
-                        .background(Theme.card, in: Capsule())
-                    if let next = nextEpisode {
-                        roundButton("forward.end.fill") { play(next) }
-                    }
-                    Spacer()
-                }
-                .foregroundStyle(.white)
-
-                if isLive {
+                if isLiveItem {
                     epgSection
                     if !request.related.isEmpty {
                         Text("Mais canais • \(item.group)").font(.headline)
@@ -289,7 +646,18 @@ struct PlayerScreen: View {
                         }
                     }
                 } else if !request.queue.isEmpty, let ep = episode {
-                    Text("Temporada \(ep.season)").font(.headline)
+                    HStack {
+                        Text("Temporada \(ep.season)").font(.headline)
+                        Spacer()
+                        if let next = nextEpisode {
+                            Button { play(next) } label: {
+                                Label("Próximo", systemImage: "forward.end.fill").font(.caption.bold())
+                                    .padding(.horizontal, 12).padding(.vertical, 7)
+                                    .background(Theme.accentGradient, in: Capsule())
+                            }
+                            .buttonStyle(PressableStyle())
+                        }
+                    }
                     LazyVStack(spacing: 8) {
                         ForEach(request.queue.filter { $0.season == ep.season }) { e in
                             Button { play(e) } label: {
@@ -303,6 +671,7 @@ struct PlayerScreen: View {
                     Text(plot).font(.subheadline).foregroundStyle(Theme.textDim)
                 }
             }
+            .foregroundStyle(.white)
             .padding(16)
         }
     }
@@ -343,18 +712,6 @@ struct PlayerScreen: View {
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func roundButton(_ icon: String, action: @escaping () -> Void) -> some View {
-        Button {
-            Haptics.tap()
-            action()
-        } label: {
-            Image(systemName: icon)
-                .frame(width: 52, height: 38)
-                .background(Theme.card, in: Capsule())
-        }
-        .buttonStyle(PressableStyle())
-    }
-
     private func play(_ e: Episode) {
         guard let url = AppStore.makeURL(e.url) else { return }
         Haptics.soft()
@@ -363,6 +720,7 @@ struct PlayerScreen: View {
         subtitle = "\(request.item.name) • T\(e.season) • E\(e.number)"
         store.noteEpisodeStarted(e, show: request.item)
         start(url: url, key: AppStore.episodeKey(e))
+        bumpControls()
     }
 
     private func switchTo(_ ch: MediaItem) {
@@ -373,6 +731,7 @@ struct PlayerScreen: View {
         subtitle = ch.group
         epg = []
         start(url: url, key: nil)
+        bumpControls()
         Task { await loadEPG() }
     }
 

@@ -4,6 +4,7 @@ import UIKit
 
 @main
 struct DiamondTVApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = AppStore()
 
     init() {

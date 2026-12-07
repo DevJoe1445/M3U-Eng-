@@ -139,12 +139,12 @@ final class AppStore: ObservableObject {
         lastUpdated = Date()
     }
 
-    static func localFile(_ ref: String) -> URL {
+    nonisolated static func localFile(_ ref: String) -> URL {
         let name = String(ref.dropFirst("local:".count))
         return playlistsDir.appendingPathComponent(name)
     }
 
-    static var playlistsDir: URL {
+    nonisolated static var playlistsDir: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("playlists")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir

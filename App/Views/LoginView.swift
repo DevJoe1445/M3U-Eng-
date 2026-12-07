@@ -62,7 +62,7 @@ struct LoginView: View {
             if store.isLoading { LoadingOverlay() }
         }
         .onAppear {
-            withAnimation(.spring(response: 0.8, dampingFraction: 0.7).delay(0.1)) { appear = true }
+            withAnimation(.spring(response: 0.55, dampingFraction: 0.8)) { appear = true }
         }
         .sheet(item: $sheet) { s in
             Group {
@@ -119,46 +119,55 @@ struct LoginTile: View {
             action()
         } label: {
             ZStack {
-                RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-                    .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
-                RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-                    .fill(LinearGradient(colors: [.white.opacity(0.35), .clear], startPoint: .top, endPoint: .center))
-                RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
-                    .stroke(.white.opacity(0.25), lineWidth: 1)
-                Image(systemName: icon)
-                    .font(.system(size: size * 0.38, weight: .bold))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.25), radius: 4, y: 3)
-                    .symbolRenderingMode(.hierarchical)
+                // brilho por tras (degrade, anima so opacidade)
+                RadialGradient(colors: [(colors.first ?? Theme.accent).opacity(0.7), .clear], center: .center, startRadius: size * 0.3, endRadius: size * 0.95)
+                    .frame(width: size * 2, height: size * 2)
+                    .opacity(pulse ? 1 : 0.35)
+                ZStack {
+                    RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
+                        .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                    RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
+                        .fill(LinearGradient(colors: [.white.opacity(0.35), .clear], startPoint: .top, endPoint: .center))
+                    RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
+                        .stroke(.white.opacity(0.25), lineWidth: 1)
+                    Image(systemName: icon)
+                        .font(.system(size: size * 0.38, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: size, height: size)
+                .drawingGroup()
             }
             .frame(width: size, height: size)
-            .shadow(color: (colors.first ?? Theme.accent).opacity(pulse ? 0.75 : 0.35), radius: pulse ? 22 : 12, y: 6)
+            .contentShape(Rectangle())
         }
         .buttonStyle(PressableStyle())
         .offset(y: appear ? 0 : 60)
         .opacity(appear ? 1 : 0)
-        .animation(.spring(response: 0.7, dampingFraction: 0.7).delay(0.35 + delay), value: appear)
+        .animation(.spring(response: 0.6, dampingFraction: 0.75).delay(0.25 + delay), value: appear)
         .onAppear {
             withAnimation(.easeInOut(duration: 2).delay(delay * 4).repeatForever(autoreverses: true)) { pulse = true }
         }
     }
 }
 
-/// Bolhas de luz se mexendo devagar no fundo.
+/// Luzes se mexendo devagar no fundo (degrades, sem desfoque pesado).
 struct FloatingOrbs: View {
     @State private var move = false
     var body: some View {
         ZStack {
-            Circle().fill(Theme.accent.opacity(0.35)).frame(width: 260).blur(radius: 70)
-                .offset(x: move ? -120 : -60, y: move ? -260 : -180)
-            Circle().fill(Color.blue.opacity(0.25)).frame(width: 220).blur(radius: 70)
-                .offset(x: move ? 140 : 80, y: move ? 240 : 320)
-            Circle().fill(Color.pink.opacity(0.18)).frame(width: 180).blur(radius: 60)
-                .offset(x: move ? 120 : 160, y: move ? -60 : 20)
+            orb(Theme.accent.opacity(0.45), 300).offset(x: move ? -120 : -60, y: move ? -260 : -190)
+            orb(Color.blue.opacity(0.30), 280).offset(x: move ? 140 : 90, y: move ? 250 : 320)
+            orb(Color.pink.opacity(0.22), 220).offset(x: move ? 120 : 160, y: move ? -60 : 10)
         }
+        .drawingGroup()
         .ignoresSafeArea()
         .allowsHitTesting(false)
-        .onAppear { withAnimation(.easeInOut(duration: 7).repeatForever(autoreverses: true)) { move = true } }
+        .onAppear { withAnimation(.easeInOut(duration: 8).repeatForever(autoreverses: true)) { move = true } }
+    }
+
+    private func orb(_ color: Color, _ size: CGFloat) -> some View {
+        RadialGradient(colors: [color, .clear], center: .center, startRadius: 0, endRadius: size / 2)
+            .frame(width: size, height: size)
     }
 }
 

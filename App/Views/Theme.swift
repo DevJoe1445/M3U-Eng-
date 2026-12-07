@@ -340,31 +340,31 @@ struct AnimatedLogo: View {
 
     var body: some View {
         ZStack {
-            Ellipse()
-                .fill(RadialGradient(colors: [Theme.accent.opacity(glow ? 0.65 : 0.28), .clear],
-                                     center: .center, startRadius: 0, endRadius: height))
-                .frame(width: height * 2.2, height: height * 1.5)
-                .blur(radius: 24)
-                .scaleEffect(glow ? 1.08 : 0.92)
-            Image("Logo").resizable().scaledToFit().frame(height: height)
-                .overlay(
-                    GeometryReader { g in
-                        LinearGradient(colors: [.clear, .white.opacity(0.75), .clear], startPoint: .leading, endPoint: .trailing)
-                            .frame(width: g.size.width * 0.28)
-                            .rotationEffect(.degrees(18))
-                            .offset(x: shine * g.size.width)
-                    }
-                    .mask(Image("Logo").resizable().scaledToFit())
-                    .blendMode(.screen)
-                )
-                .shadow(color: Theme.accent.opacity(glow ? 0.8 : 0.4), radius: glow ? 26 : 12)
-                .offset(y: float ? -7 : 7)
-                .rotation3DEffect(.degrees(float ? 4 : -4), axis: (x: 0, y: 1, z: 0))
+            // brilho atras da logo: degrade (leve) animando so opacidade e escala
+            RadialGradient(colors: [Theme.accent.opacity(0.55), Theme.accent.opacity(0.15), .clear],
+                           center: .center, startRadius: 0, endRadius: height * 1.05)
+                .frame(width: height * 2.4, height: height * 1.7)
+                .scaleEffect(glow ? 1.06 : 0.9)
+                .opacity(glow ? 1 : 0.55)
+            ZStack {
+                Image("Logo").resizable().scaledToFit()
+                GeometryReader { g in
+                    LinearGradient(colors: [.clear, .white.opacity(0.7), .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: g.size.width * 0.28)
+                        .rotationEffect(.degrees(18))
+                        .offset(x: shine * g.size.width)
+                }
+                .mask(Image("Logo").resizable().scaledToFit())
+                .blendMode(.screen)
+            }
+            .frame(height: height)
+            .drawingGroup()
+            .offset(y: float ? -6 : 6)
             SparkleField(width: height * 1.6, height: height)
         }
         .onAppear {
             withAnimation(.easeInOut(duration: 2.8).repeatForever(autoreverses: true)) { float = true }
-            withAnimation(.easeInOut(duration: 1.9).repeatForever(autoreverses: true)) { glow = true }
+            withAnimation(.easeInOut(duration: 2.2).repeatForever(autoreverses: true)) { glow = true }
             withAnimation(.easeInOut(duration: 2.6).delay(0.5).repeatForever(autoreverses: false)) { shine = 1.4 }
         }
     }
@@ -395,11 +395,9 @@ struct Sparkle: View {
     var body: some View {
         Image(systemName: "sparkle")
             .font(.system(size: size, weight: .bold))
-            .foregroundStyle(.white)
-            .shadow(color: .cyan.opacity(0.8), radius: 6)
+            .foregroundStyle(LinearGradient(colors: [.white, Color(red: 0.7, green: 0.9, blue: 1)], startPoint: .top, endPoint: .bottom))
             .scaleEffect(on ? 1 : 0.2)
             .opacity(on ? 1 : 0)
-            .rotationEffect(.degrees(on ? 45 : 0))
             .onAppear {
                 withAnimation(.easeInOut(duration: 1.3).delay(delay).repeatForever(autoreverses: true)) { on = true }
             }

@@ -1,13 +1,19 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Tela de entrada: logo animada + tres botoes ilustrados (link M3U, DNS, arquivo).
 struct LoginView: View {
     @EnvironmentObject var store: AppStore
-    @State private var m3uURL = ""
-    @State private var listName = ""
-    @State private var showDNS = false
+    @State private var sheet: LoginSheet?
     @State private var showFile = false
+    @State private var showInfo = false
     @State private var error: String?
+    @State private var appear = false
+
+    enum LoginSheet: String, Identifiable {
+        case m3u, dns
+        var id: String { rawValue }
+    }
 
     private var fileTypes: [UTType] {
         [UTType(filenameExtension: "m3u"), UTType(filenameExtension: "m3u8"), .plainText, .text, .data].compactMap { $0 }
@@ -16,70 +22,66 @@ struct LoginView: View {
     var body: some View {
         ZStack {
             ScreenBackground()
-            ScrollView {
-                VStack(spacing: 22) {
-                    LogoView(height: 150).padding(.top, 30)
-                    Text("Sua TV, sem limites!").font(.headline).foregroundStyle(Theme.textDim)
+            FloatingOrbs()
 
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Entrar com lista M3U").font(.headline)
-                        InputField(placeholder: "Nome da lista (opcional)", text: $listName, icon: "tag")
-                        InputField(placeholder: "URL da lista (http://...)", text: $m3uURL, icon: "link", keyboard: .URL)
-                        Button {
-                            submitM3U()
-                        } label: {
-                            HStack { Text("Entrar"); Image(systemName: "play.fill") }
-                        }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .disabled(m3uURL.trimmingCharacters(in: .whitespaces).isEmpty)
-                        .opacity(m3uURL.trimmingCharacters(in: .whitespaces).isEmpty ? 0.5 : 1)
-
-                        Button { showFile = true } label: {
-                            Label("Abrir arquivo .m3u do iPhone", systemImage: "folder")
-                        }
-                        .buttonStyle(SecondaryButtonStyle())
+            VStack(spacing: 0) {
+                HStack {
+                    Spacer()
+                    Button { showInfo = true } label: {
+                        Image(systemName: "info.circle")
+                            .font(.title3)
+                            .foregroundStyle(Theme.textDim)
+                            .frame(width: 44, height: 44)
                     }
-                    .padding(18)
-                    .background(Theme.card.opacity(0.6), in: RoundedRectangle(cornerRadius: 20))
-
-                    Button { showDNS = true } label: {
-                        Label("Login por DNS (usuário e senha)", systemImage: "server.rack")
-                    }
-                    .buttonStyle(SecondaryButtonStyle())
-
-                    if !store.sources.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("Listas salvas").font(.headline)
-                            ForEach(store.sources) { s in
-                                SavedSourceRow(source: s) {
-                                    Task { await enter(s) }
-                                } onDelete: {
-                                    store.removeSource(s)
-                                }
-                            }
-                        }
-                    }
-
-                    Text("O Diamond TV é apenas um reprodutor e não fornece canais. Use somente listas às quais você tem direito.")
-                        .font(.footnote).multilineTextAlignment(.center).foregroundStyle(Theme.textDim)
-                        .padding(.bottom, 30)
                 }
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 12)
+
+                Spacer()
+                AnimatedLogo(height: 190)
+                    .scaleEffect(appear ? 1 : 0.7)
+                    .opacity(appear ? 1 : 0)
+                Spacer()
+
+                HStack(spacing: 18) {
+                    LoginTile(icon: "link", colors: [Color(red: 0.62, green: 0.32, blue: 1), Color(red: 0.36, green: 0.12, blue: 0.85)], delay: 0.0, appear: appear) {
+                        sheet = .m3u
+                    }
+                    .accessibilityLabel("Entrar com URL M3U")
+                    LoginTile(icon: "server.rack", colors: [Color(red: 0.25, green: 0.55, blue: 1), Color(red: 0.32, green: 0.18, blue: 0.9)], delay: 0.08, appear: appear, big: true) {
+                        sheet = .dns
+                    }
+                    .accessibilityLabel("Entrar por DNS")
+                    LoginTile(icon: "folder.fill", colors: [Color(red: 0.95, green: 0.45, blue: 0.85), Color(red: 0.55, green: 0.2, blue: 0.9)], delay: 0.16, appear: appear) {
+                        showFile = true
+                    }
+                    .accessibilityLabel("Abrir arquivo M3U")
+                }
+                .padding(.bottom, 70)
             }
-            .scrollDismissesKeyboard(.interactively)
 
             if store.isLoading { LoadingOverlay() }
         }
-        .sheet(isPresented: $showDNS) {
-            DNSLoginView().environmentObject(store)
+        .onAppear {
+            withAnimation(.spring(response: 0.8, dampingFraction: 0.7).delay(0.1)) { appear = true }
+        }
+        .sheet(item: $sheet) { s in
+            Group {
+                switch s {
+                case .m3u: M3ULoginSheet()
+                case .dns: DNSLoginSheet()
+                }
+            }
+            .environmentObject(store)
         }
         .fileImporter(isPresented: $showFile, allowedContentTypes: fileTypes) { result in
             switch result {
             case .success(let url):
                 do {
                     let ref = try AppStore.importFile(url)
-                    let name = nonEmpty(listName) ?? url.deletingPathExtension().lastPathComponent
-                    Task { await enter(PlaylistSource(name: name, kind: .m3u, m3uURL: ref)) }
+                    let name = url.deletingPathExtension().lastPathComponent
+                    Task {
+                        do { try await store.login(PlaylistSource(name: name, kind: .m3u, m3uURL: ref)) } catch { self.error = friendlyError(error) }
+                    }
                 } catch {
                     self.error = friendlyError(error)
                 }
@@ -92,70 +94,194 @@ struct LoginView: View {
         } message: {
             Text(error ?? "")
         }
-    }
-
-    private func submitM3U() {
-        let url = m3uURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let host = URL(string: url)?.host ?? "Minha lista"
-        let source = PlaylistSource(name: nonEmpty(listName) ?? host, kind: .m3u, m3uURL: url)
-        Task { await enter(source) }
-    }
-
-    private func enter(_ s: PlaylistSource) async {
-        do { try await store.login(s) } catch { self.error = friendlyError(error) }
+        .alert("Diamond TV", isPresented: $showInfo) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("🔗 Lista M3U por link\n🖥 Servidor por DNS, usuário e senha\n📁 Arquivo .m3u do iPhone\n\nO Diamond TV é apenas um reprodutor e não fornece canais. Use somente listas às quais você tem direito.")
+        }
     }
 }
 
-struct SavedSourceRow: View {
-    let source: PlaylistSource
-    let onTap: () -> Void
-    let onDelete: () -> Void
+/// Botao ilustrado grande (so icone) com brilho e entrada animada.
+struct LoginTile: View {
+    let icon: String
+    let colors: [Color]
+    let delay: Double
+    let appear: Bool
+    var big = false
+    let action: () -> Void
+    @State private var pulse = false
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: source.kind == .xtream ? "server.rack" : "list.bullet.rectangle")
-                .foregroundStyle(.white)
-                .frame(width: 40, height: 40)
-                .background(Theme.accentGradient, in: RoundedRectangle(cornerRadius: 10))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(source.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                Text(source.kind == .xtream ? "DNS • \(source.displayAddress)" : source.displayAddress)
-                    .font(.caption).foregroundStyle(Theme.textDim).lineLimit(1)
+        let size: CGFloat = big ? 104 : 88
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
+                    .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+                RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
+                    .fill(LinearGradient(colors: [.white.opacity(0.35), .clear], startPoint: .top, endPoint: .center))
+                RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
+                    .stroke(.white.opacity(0.25), lineWidth: 1)
+                Image(systemName: icon)
+                    .font(.system(size: size * 0.38, weight: .bold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.25), radius: 4, y: 3)
+                    .symbolRenderingMode(.hierarchical)
             }
-            Spacer()
-            Menu {
-                Button(action: onTap) { Label("Entrar", systemImage: "play.fill") }
-                Button(role: .destructive, action: onDelete) { Label("Remover", systemImage: "trash") }
-            } label: {
-                Image(systemName: "ellipsis").frame(width: 34, height: 34)
-            }
+            .frame(width: size, height: size)
+            .shadow(color: (colors.first ?? Theme.accent).opacity(pulse ? 0.75 : 0.35), radius: pulse ? 22 : 12, y: 6)
         }
-        .padding(12)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onTap)
+        .buttonStyle(PressableStyle())
+        .offset(y: appear ? 0 : 60)
+        .opacity(appear ? 1 : 0)
+        .animation(.spring(response: 0.7, dampingFraction: 0.7).delay(0.35 + delay), value: appear)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 2).delay(delay * 4).repeatForever(autoreverses: true)) { pulse = true }
+        }
+    }
+}
+
+/// Bolhas de luz se mexendo devagar no fundo.
+struct FloatingOrbs: View {
+    @State private var move = false
+    var body: some View {
+        ZStack {
+            Circle().fill(Theme.accent.opacity(0.35)).frame(width: 260).blur(radius: 70)
+                .offset(x: move ? -120 : -60, y: move ? -260 : -180)
+            Circle().fill(Color.blue.opacity(0.25)).frame(width: 220).blur(radius: 70)
+                .offset(x: move ? 140 : 80, y: move ? 240 : 320)
+            Circle().fill(Color.pink.opacity(0.18)).frame(width: 180).blur(radius: 60)
+                .offset(x: move ? 120 : 160, y: move ? -60 : 20)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .onAppear { withAnimation(.easeInOut(duration: 7).repeatForever(autoreverses: true)) { move = true } }
     }
 }
 
 struct LoadingOverlay: View {
+    @State private var spin = false
     var body: some View {
         ZStack {
-            Color.black.opacity(0.55).ignoresSafeArea()
-            VStack(spacing: 14) {
-                ProgressView().controlSize(.large).tint(.white)
-                Text("Carregando a lista...").font(.subheadline)
+            Color.black.opacity(0.6).ignoresSafeArea()
+            ZStack {
+                Circle().stroke(Theme.card, lineWidth: 6).frame(width: 84, height: 84)
+                Circle().trim(from: 0, to: 0.3)
+                    .stroke(Theme.accentGradient, style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                    .frame(width: 84, height: 84)
+                    .rotationEffect(.degrees(spin ? 360 : 0))
+                Image("Logo").resizable().scaledToFit().frame(width: 56)
             }
-            .padding(28)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
+            .shadow(color: Theme.accent.opacity(0.6), radius: 20)
+        }
+        .transition(.opacity)
+        .onAppear { withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) { spin = true } }
+    }
+}
+
+/// Cabecalho ilustrado das janelas de login.
+private struct SheetHeader: View {
+    let icon: String
+    var body: some View {
+        ZStack {
+            Circle().fill(Theme.accent.opacity(0.25)).frame(width: 120, height: 120).blur(radius: 20)
+            Image(systemName: icon)
+                .font(.system(size: 38, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 86, height: 86)
+                .background(Theme.accentGradient, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .shadow(color: Theme.accent.opacity(0.6), radius: 16, y: 6)
+        }
+        .padding(.top, 26)
+    }
+}
+
+/// Botao redondo de confirmar (seta).
+private struct GoButton: View {
+    let enabled: Bool
+    let action: () -> Void
+    var body: some View {
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            Image(systemName: "arrow.right")
+                .font(.system(size: 26, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 72, height: 72)
+                .background(Theme.accentGradient, in: Circle())
+                .shadow(color: Theme.accent.opacity(enabled ? 0.7 : 0), radius: 16, y: 6)
+        }
+        .buttonStyle(PressableStyle())
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+        .animation(.easeOut(duration: 0.2), value: enabled)
+    }
+}
+
+/// Entrar com URL M3U (so icones).
+struct M3ULoginSheet: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var url = ""
+    @State private var name = ""
+    @State private var error: String?
+
+    var body: some View {
+        ZStack {
+            ScreenBackground()
+            VStack(spacing: 16) {
+                SheetHeader(icon: "link")
+                InputField(placeholder: "http://", text: $url, icon: "link", keyboard: .URL)
+                InputField(placeholder: "", text: $name, icon: "tag.fill")
+                Button {
+                    if let s = UIPasteboard.general.string { url = s.trimmingCharacters(in: .whitespacesAndNewlines) }
+                } label: {
+                    Image(systemName: "doc.on.clipboard.fill")
+                        .font(.title3).foregroundStyle(Theme.accent)
+                        .frame(width: 54, height: 44)
+                        .background(Theme.card, in: Capsule())
+                }
+                .buttonStyle(PressableStyle())
+                .accessibilityLabel("Colar")
+                Spacer()
+                GoButton(enabled: !url.trimmingCharacters(in: .whitespaces).isEmpty) {
+                    Task { await submit() }
+                }
+                .padding(.bottom, 20)
+            }
+            .padding(.horizontal, 22)
+            if store.isLoading { LoadingOverlay() }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .alert("Não foi possível entrar", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(error ?? "")
+        }
+    }
+
+    private func submit() async {
+        let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = URL(string: u)?.host ?? "Minha lista"
+        do {
+            try await store.login(PlaylistSource(name: nonEmpty(name) ?? host, kind: .m3u, m3uURL: u))
+            Haptics.success()
+            dismiss()
+        } catch {
+            self.error = friendlyError(error)
         }
     }
 }
 
-/// Botao "Login por DNS": preencher DNS, usuario e senha (Xtream Codes).
-struct DNSLoginView: View {
+/// Entrar por DNS + usuario + senha (so icones).
+struct DNSLoginSheet: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    @State private var name = ""
     @State private var dns = ""
     @State private var user = ""
     @State private var pass = ""
@@ -166,55 +292,39 @@ struct DNSLoginView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ZStack {
-                ScreenBackground()
-                ScrollView {
-                    VStack(spacing: 14) {
-                        Image(systemName: "server.rack")
-                            .font(.system(size: 34)).foregroundStyle(.white)
-                            .frame(width: 76, height: 76)
-                            .background(Theme.accentGradient, in: RoundedRectangle(cornerRadius: 20))
-                            .padding(.top, 10)
-                        Text("Preencha os dados do seu servidor").foregroundStyle(Theme.textDim)
-                        InputField(placeholder: "Nome da lista (opcional)", text: $name, icon: "tag")
-                        InputField(placeholder: "DNS (ex.: http://servidor.com:8080)", text: $dns, icon: "globe", keyboard: .URL)
-                        InputField(placeholder: "Usuário", text: $user, icon: "person")
-                        InputField(placeholder: "Senha", text: $pass, icon: "lock", secure: true)
-                        Button {
-                            Task { await submit() }
-                        } label: {
-                            HStack { Text("Entrar"); Image(systemName: "play.fill") }
-                        }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .disabled(!canSubmit)
-                        .opacity(canSubmit ? 1 : 0.5)
-                        .padding(.top, 6)
-                    }
-                    .padding(20)
+        ZStack {
+            ScreenBackground()
+            ScrollView {
+                VStack(spacing: 16) {
+                    SheetHeader(icon: "server.rack")
+                    InputField(placeholder: "http://servidor:porta", text: $dns, icon: "globe", keyboard: .URL)
+                    InputField(placeholder: "", text: $user, icon: "person.fill")
+                    InputField(placeholder: "", text: $pass, icon: "lock.fill", secure: true)
+                    GoButton(enabled: canSubmit) { Task { await submit() } }
+                        .padding(.top, 14)
                 }
-                if store.isLoading { LoadingOverlay() }
+                .padding(.horizontal, 22)
+                .padding(.bottom, 30)
             }
-            .navigationTitle("Login por DNS")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Fechar") { dismiss() } }
-            }
-            .alert("Não foi possível entrar", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(error ?? "")
-            }
+            .scrollDismissesKeyboard(.interactively)
+            if store.isLoading { LoadingOverlay() }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .alert("Não foi possível entrar", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(error ?? "")
         }
     }
 
     private func submit() async {
         let server = XtreamClient.normalize(dns)
         let host = URL(string: server)?.host ?? "Meu servidor"
-        let s = PlaylistSource(name: nonEmpty(name) ?? host, kind: .xtream, m3uURL: nil,
-                               server: server, username: user, password: pass)
+        let s = PlaylistSource(name: host, kind: .xtream, m3uURL: nil, server: server, username: user, password: pass)
         do {
             try await store.login(s)
+            Haptics.success()
             dismiss()
         } catch {
             self.error = friendlyError(error)

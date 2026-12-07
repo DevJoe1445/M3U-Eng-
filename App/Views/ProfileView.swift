@@ -13,39 +13,39 @@ func daysLeft(_ acc: AccountInfo?) -> Int? {
     return Calendar.current.dateComponents([.day], from: Date(), to: exp).day
 }
 
-// MARK: Perfil (print 7)
+// MARK: Perfil (didatico)
 
 struct ProfileView: View {
     @EnvironmentObject var store: AppStore
     @State private var confirmExit = false
+    @State private var ringAnim = false
+
+    private var acc: AccountInfo? { store.account }
+    private var expired: Bool { (daysLeft(acc) ?? 1) < 0 }
+
+    /// Fracao do plano que ainda resta (para o anel).
+    private var remainingFraction: Double {
+        guard let a = acc else { return 0 }
+        if a.unlimited { return 1 }
+        guard let exp = a.expiration else { return 0 }
+        let start = a.createdAt ?? Calendar.current.date(byAdding: .day, value: -30, to: Date())!
+        let total = exp.timeIntervalSince(start)
+        guard total > 0 else { return 0 }
+        return max(0, min(1, exp.timeIntervalSinceNow / total))
+    }
 
     var body: some View {
-        NavigationStack {
+        ZoomStack {
             ZStack {
                 ScreenBackground()
-                ScrollView {
+                ScrollView(showsIndicators: false) {
                     VStack(spacing: 18) {
                         header
-                        VStack(spacing: 0) {
-                            ProfileRow(icon: "calendar", title: "Meu Plano", trailing: planTrailing)
-                            Divider().overlay(Theme.stroke)
-                            NavigationLink(value: Route.favorites) { ProfileRow(icon: "heart", title: "Favoritos", chevron: true) }
-                            Divider().overlay(Theme.stroke)
-                            NavigationLink(value: Route.history) { ProfileRow(icon: "clock.arrow.circlepath", title: "Histórico", chevron: true) }
-                        }
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
-
-                        VStack(spacing: 0) {
-                            NavigationLink(value: Route.settings) { ProfileRow(icon: "gearshape", title: "Configurações", chevron: true) }
-                            Divider().overlay(Theme.stroke)
-                            NavigationLink { AboutView() } label: { ProfileRow(icon: "info.circle", title: "Sobre o App", chevron: true) }
-                            Divider().overlay(Theme.stroke)
-                            Button { confirmExit = true } label: { ProfileRow(icon: "power", title: "Sair") }
-                        }
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16))
+                        planCard
+                        statsRow
+                        actionsGrid
                     }
                     .foregroundStyle(.white)
-                    .buttonStyle(.plain)
                     .padding(16)
                 }
             }
@@ -54,40 +54,176 @@ struct ProfileView: View {
             .confirmationDialog("Sair desta lista?", isPresented: $confirmExit, titleVisibility: .visible) {
                 Button("Sair", role: .destructive) { store.logout() }
             } message: {
-                Text("A lista continua salva na tela de entrada.")
+                Text("A lista continua salva em Configurações.")
             }
+            .onAppear { withAnimation(.easeOut(duration: 1.2).delay(0.2)) { ringAnim = true } }
         }
-    }
-
-    private var planTrailing: String {
-        if store.account?.unlimited == true { return "Ilimitado" }
-        if let exp = store.account?.expiration { return "Ativo até \(formatDate(exp))" }
-        return "—"
     }
 
     private var header: some View {
         HStack(spacing: 14) {
-            Image(systemName: "person.fill")
-                .font(.system(size: 30))
-                .frame(width: 66, height: 66)
-                .background(Theme.cardHi, in: Circle())
-                .overlay(Circle().stroke(Theme.accentGradient, lineWidth: 2))
-            VStack(alignment: .leading, spacing: 4) {
+            ZStack {
+                Circle().fill(Theme.accentGradient).frame(width: 64, height: 64)
+                Text(String((store.activeSource?.username ?? store.activeSource?.name ?? "D").prefix(1)).uppercased())
+                    .font(.system(size: 28, weight: .heavy, design: .rounded))
+            }
+            .overlay(alignment: .bottomTrailing) {
+                Image(systemName: "crown.fill").font(.system(size: 13)).foregroundStyle(Theme.gold)
+                    .padding(5).background(Theme.bg, in: Circle())
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(store.activeSource?.username ?? store.activeSource?.name ?? "Minha lista")
+                    .font(.title3.bold()).lineLimit(1)
                 HStack(spacing: 6) {
-                    Text(store.activeSource?.username ?? store.activeSource?.name ?? "Minha lista")
-                        .font(.title3.bold()).lineLimit(1)
-                    Image(systemName: "crown.fill").foregroundStyle(.yellow).font(.caption)
+                    Image(systemName: store.activeSource?.kind == .xtream || store.xtream != nil ? "server.rack" : "link")
+                    Text(store.activeSource?.name ?? "").lineLimit(1)
                 }
-                Text(store.activeSource?.name ?? "").font(.subheadline).foregroundStyle(Theme.textDim).lineLimit(1)
+                .font(.caption).foregroundStyle(Theme.textDim)
             }
             Spacer()
+            statusPill
+        }
+        .padding(.top, 10)
+    }
+
+    private var statusPill: some View {
+        let (text, color): (String, Color) = {
+            if acc == nil { return ("Lista", Theme.accent) }
+            if expired { return ("Expirada", Theme.danger) }
+            return ("Ativa", .green)
+        }()
+        return HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(text).font(.caption.bold())
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(color.opacity(0.15), in: Capsule())
+        .overlay(Capsule().stroke(color.opacity(0.5)))
+    }
+
+    /// Anel com os dias restantes + validade e telas.
+    private var planCard: some View {
+        HStack(spacing: 18) {
+            ZStack {
+                Circle().stroke(Color.white.opacity(0.08), lineWidth: 12)
+                Circle()
+                    .trim(from: 0, to: ringAnim ? remainingFraction : 0)
+                    .stroke(expired ? AnyShapeStyle(Theme.danger) : AnyShapeStyle(AngularGradient(colors: [Theme.accent2, Color(red: 0.75, green: 0.5, blue: 1), Theme.accent], center: .center)),
+                            style: StrokeStyle(lineWidth: 12, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                VStack(spacing: 0) {
+                    if acc?.unlimited == true {
+                        Image(systemName: "infinity").font(.system(size: 30, weight: .bold))
+                    } else if let d = daysLeft(acc) {
+                        Text("\(max(0, d))").font(.system(size: 32, weight: .heavy, design: .rounded))
+                        Text(d == 1 ? "dia" : "dias").font(.caption2.bold()).foregroundStyle(Theme.textDim)
+                    } else {
+                        Image(systemName: "questionmark").font(.system(size: 26, weight: .bold))
+                    }
+                }
+            }
+            .frame(width: 110, height: 110)
+
+            VStack(alignment: .leading, spacing: 12) {
+                planLine("calendar", "Válido até", validityText(acc))
+                if let m = acc?.maxConnections {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "rectangle.on.rectangle").foregroundStyle(Theme.accent).frame(width: 18)
+                            Text("Telas em uso").font(.caption).foregroundStyle(Theme.textDim)
+                        }
+                        HStack(spacing: 4) {
+                            ForEach(0..<min(max(m, 1), 8), id: \.self) { i in
+                                Image(systemName: i < (acc?.activeConnections ?? 0) ? "tv.fill" : "tv")
+                                    .font(.caption)
+                                    .foregroundStyle(i < (acc?.activeConnections ?? 0) ? Theme.accent : Theme.textDim)
+                            }
+                            Text("\(acc?.activeConnections ?? 0)/\(m)").font(.caption.bold()).padding(.leading, 4)
+                        }
+                    }
+                }
+                if let c = acc?.createdAt { planLine("clock", "Desde", formatDate(c)) }
+                if acc == nil {
+                    Text("Esta lista não informa validade.").font(.caption).foregroundStyle(Theme.textDim)
+                }
+            }
+            Spacer(minLength: 0)
         }
         .padding(18)
         .background(
-            LinearGradient(colors: [Theme.accent2.opacity(0.9), Theme.bg2], startPoint: .topLeading, endPoint: .bottomTrailing),
-            in: RoundedRectangle(cornerRadius: 20)
+            LinearGradient(colors: [Theme.cardHi, Theme.card], startPoint: .topLeading, endPoint: .bottomTrailing),
+            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
         )
-        .padding(.top, 8)
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).stroke(Theme.accent.opacity(0.25)))
+    }
+
+    private func planLine(_ icon: String, _ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: icon).foregroundStyle(Theme.accent).frame(width: 18)
+                Text(label).font(.caption).foregroundStyle(Theme.textDim)
+            }
+            Text(value).font(.subheadline.bold())
+        }
+    }
+
+    private var statsRow: some View {
+        HStack(spacing: 10) {
+            statTile("tv.fill", store.library?.allLive.count ?? 0, "Canais") { store.selectedTab = 1 }
+            statTile("film.fill", store.library?.allMovies.count ?? 0, "Filmes") { store.selectedTab = 2 }
+            statTile("play.rectangle.on.rectangle.fill", store.library?.allSeries.count ?? 0, "Séries") { store.selectedTab = 3 }
+        }
+    }
+
+    private func statTile(_ icon: String, _ n: Int, _ label: String, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.tap()
+            action()
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: icon).font(.title3).foregroundStyle(Theme.accent)
+                Text(shortNumber(n)).font(.headline.weight(.heavy))
+                Text(label).font(.caption2).foregroundStyle(Theme.textDim)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 14)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Theme.stroke))
+        }
+        .buttonStyle(PressableStyle())
+    }
+
+    private var actionsGrid: some View {
+        let cols = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
+        return LazyVGrid(columns: cols, spacing: 12) {
+            NavigationLink(value: Route.favorites) { ActionTile(icon: "heart.fill", title: "Favoritos", color: .pink) }
+            NavigationLink(value: Route.history) { ActionTile(icon: "clock.arrow.circlepath", title: "Histórico", color: .orange) }
+            NavigationLink(value: Route.search) { ActionTile(icon: "magnifyingglass", title: "Buscar", color: .cyan) }
+            NavigationLink(value: Route.settings) { ActionTile(icon: "gearshape.fill", title: "Ajustes", color: Theme.accent) }
+            NavigationLink { AboutView() } label: { ActionTile(icon: "info.circle.fill", title: "Sobre", color: .blue) }
+            Button { confirmExit = true } label: { ActionTile(icon: "power", title: "Sair", color: Theme.danger) }
+        }
+        .buttonStyle(PressableStyle())
+    }
+}
+
+struct ActionTile: View {
+    let icon: String
+    let title: String
+    let color: Color
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 46, height: 46)
+                .background(LinearGradient(colors: [color, color.opacity(0.6)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: color.opacity(0.45), radius: 8, y: 4)
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.white)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 14)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Theme.stroke))
     }
 }
 
@@ -232,7 +368,7 @@ struct SettingsView: View {
                                 Image(systemName: "trash").foregroundStyle(Theme.accent)
                                 Text("Limpar Cache")
                                 Spacer()
-                                Text("\(URLCache.shared.currentDiskUsage / 1_048_576) MB").font(.caption).foregroundStyle(Theme.textDim)
+                                Text("\(ImagePipeline.shared.diskUsageMB) MB").font(.caption).foregroundStyle(Theme.textDim)
                             }
                             .rowStyle()
                         }

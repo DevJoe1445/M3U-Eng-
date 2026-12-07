@@ -7,8 +7,24 @@ struct PlayRequest: Identifiable {
     var url: URL
     var title: String
     var subtitle: String
-    /// Lista de canais/episodios para trocar dentro do player.
+    /// Lista de canais para trocar dentro do player.
     var related: [MediaItem] = []
+    /// Episodio tocando (series) e a fila da temporada.
+    var episode: Episode? = nil
+    var queue: [Episode] = []
+    /// Chave do progresso salvo (filmes e episodios).
+    var progressKey: String? = nil
+}
+
+struct WatchProgress: Codable, Hashable {
+    var position: Double
+    var duration: Double
+    var updated: Date
+
+    var fraction: Double { duration > 0 ? min(1, position / duration) : 0 }
+    var watched: Bool { fraction >= 0.92 }
+    /// Vale a pena continuar de onde parou?
+    var resumable: Bool { position > 20 && fraction < 0.95 }
 }
 
 enum VideoQuality: String, CaseIterable, Identifiable {
@@ -51,6 +67,9 @@ final class AppStore: ObservableObject {
     @Published var lastUpdated: Date?
     @Published var favorites: [MediaItem] = []
     @Published var recents: [MediaItem] = []
+    @Published var progress: [String: WatchProgress] = [:]
+    /// Ultimo episodio assistido de cada serie (id da serie -> episodio).
+    @Published var lastEpisode: [String: Episode] = [:]
     @Published var nowPlaying: PlayRequest?
     @Published var selectedTab: Int = 0
     @AppStorage("videoQuality") var qualityRaw: String = VideoQuality.auto.rawValue
@@ -85,6 +104,8 @@ final class AppStore: ObservableObject {
         if let m = s.m3uURL, m.hasPrefix("local:") { try? FileManager.default.removeItem(at: Self.localFile(m)) }
         UserDefaults.standard.removeObject(forKey: "fav.\(s.id.uuidString)")
         UserDefaults.standard.removeObject(forKey: "recent.\(s.id.uuidString)")
+        UserDefaults.standard.removeObject(forKey: "progress.\(s.id.uuidString)")
+        UserDefaults.standard.removeObject(forKey: "lastep.\(s.id.uuidString)")
         if activeSource?.id == s.id { logout() }
     }
 
@@ -96,6 +117,8 @@ final class AppStore: ObservableObject {
         xtream = nil
         favorites = []
         recents = []
+        progress = [:]
+        lastEpisode = [:]
         startupError = nil
         selectedTab = 0
         UserDefaults.standard.removeObject(forKey: "activeSourceID")
@@ -209,6 +232,64 @@ final class AppStore: ObservableObject {
         let dec = JSONDecoder()
         favorites = (UserDefaults.standard.data(forKey: favKey)).flatMap { try? dec.decode([MediaItem].self, from: $0) } ?? []
         recents = (UserDefaults.standard.data(forKey: recentKey)).flatMap { try? dec.decode([MediaItem].self, from: $0) } ?? []
+        progress = (UserDefaults.standard.data(forKey: progressKey)).flatMap { try? dec.decode([String: WatchProgress].self, from: $0) } ?? [:]
+        lastEpisode = (UserDefaults.standard.data(forKey: lastEpKey)).flatMap { try? dec.decode([String: Episode].self, from: $0) } ?? [:]
+    }
+
+    // MARK: assistido / continuar de onde parou
+
+    private var progressKey: String { "progress.\(activeSource?.id.uuidString ?? "")" }
+    private var lastEpKey: String { "lastep.\(activeSource?.id.uuidString ?? "")" }
+
+    static func movieKey(_ item: MediaItem) -> String { "mv:\(item.id)" }
+    static func episodeKey(_ ep: Episode) -> String { "ep:\(ep.id)" }
+
+    func progress(for key: String) -> WatchProgress? { progress[key] }
+
+    func saveProgress(key: String, position: Double, duration: Double) {
+        guard duration.isFinite, duration > 30, position.isFinite else { return }
+        progress[key] = WatchProgress(position: position, duration: duration, updated: Date())
+        if progress.count > 2000 {
+            let old = progress.sorted { $0.value.updated < $1.value.updated }.prefix(progress.count - 2000)
+            for (k, _) in old { progress[k] = nil }
+        }
+        if let d = try? JSONEncoder().encode(progress) { UserDefaults.standard.set(d, forKey: progressKey) }
+    }
+
+    func markWatched(_ ep: Episode, watched: Bool) {
+        let key = Self.episodeKey(ep)
+        if watched {
+            let dur = progress[key]?.duration ?? 2400
+            saveProgress(key: key, position: dur, duration: dur)
+        } else {
+            progress[key] = nil
+            if let d = try? JSONEncoder().encode(progress) { UserDefaults.standard.set(d, forKey: progressKey) }
+        }
+    }
+
+    private func setLastEpisode(_ ep: Episode, show: MediaItem) {
+        lastEpisode[show.id] = ep
+        if let d = try? JSONEncoder().encode(lastEpisode) { UserDefaults.standard.set(d, forKey: lastEpKey) }
+    }
+
+    /// Fracao assistida para mostrar a barrinha (filme ou ultimo episodio da serie).
+    func displayProgress(_ item: MediaItem) -> Double? {
+        switch item.kind {
+        case .movie: return progress[Self.movieKey(item)]?.fraction
+        case .series:
+            guard let ep = lastEpisode[item.id] else { return nil }
+            return progress[Self.episodeKey(ep)]?.fraction
+        case .live: return nil
+        }
+    }
+
+    /// Episodio para o botao "Continuar": o ultimo, ou o seguinte se o ultimo terminou.
+    func continueEpisode(show: MediaItem, in episodes: [Episode]) -> Episode? {
+        guard let last = lastEpisode[show.id], let idx = episodes.firstIndex(where: { $0.id == last.id }) else { return nil }
+        if progress[Self.episodeKey(last)]?.watched == true {
+            return idx + 1 < episodes.count ? episodes[idx + 1] : nil
+        }
+        return episodes[idx]
     }
 
     func isFavorite(_ item: MediaItem) -> Bool { favorites.contains { $0.id == item.id } }
@@ -232,7 +313,7 @@ final class AppStore: ObservableObject {
 
     // MARK: reproduzir
 
-    static func makeURL(_ s: String) -> URL? {
+    nonisolated static func makeURL(_ s: String) -> URL? {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         return URL(string: t) ?? t.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap(URL.init(string:))
     }
@@ -244,15 +325,23 @@ final class AppStore: ObservableObject {
         if item.kind == .live, let cat = library?.live.first(where: { $0.items.contains { $0.id == item.id } }) {
             related = cat.items
         }
-        nowPlaying = PlayRequest(item: item, url: url, title: item.name, subtitle: item.group, related: related)
+        Haptics.soft()
+        nowPlaying = PlayRequest(item: item, url: url, title: item.name, subtitle: item.group, related: related,
+                                 progressKey: item.kind == .movie ? Self.movieKey(item) : nil)
     }
 
-    func play(episode: Episode, of show: MediaItem) {
+    func play(episode: Episode, of show: MediaItem, queue: [Episode] = []) {
         guard let url = Self.makeURL(episode.url) else { return }
         addRecent(show)
-        let label = "T\(episode.season) • E\(episode.number)"
-        nowPlaying = PlayRequest(item: show, url: url, title: episode.title, subtitle: "\(show.name) • \(label)")
+        setLastEpisode(episode, show: show)
+        Haptics.soft()
+        nowPlaying = PlayRequest(item: show, url: url, title: episode.title,
+                                 subtitle: "\(show.name) • T\(episode.season) • E\(episode.number)",
+                                 episode: episode, queue: queue, progressKey: Self.episodeKey(episode))
     }
+
+    /// Troca de episodio dentro do player.
+    func noteEpisodeStarted(_ ep: Episode, show: MediaItem) { setLastEpisode(ep, show: show) }
 
     func episodes(for show: MediaItem) async throws -> [Episode] {
         if let list = library?.m3uEpisodes[show.id] { return list }
@@ -266,7 +355,7 @@ final class AppStore: ObservableObject {
     }
 
     func clearImageCache() {
-        ImageCache.shared.removeAllObjects()
+        ImagePipeline.shared.clear()
         URLCache.shared.removeAllCachedResponses()
     }
 }

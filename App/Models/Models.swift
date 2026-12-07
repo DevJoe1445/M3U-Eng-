@@ -24,7 +24,7 @@ struct Category: Identifiable, Hashable {
     var items: [MediaItem]
 }
 
-struct Episode: Identifiable, Hashable {
+struct Episode: Identifiable, Hashable, Codable {
     var id: String
     var title: String
     var season: Int

@@ -172,13 +172,16 @@ struct ChannelRow: View {
 struct PosterCard: View {
     @EnvironmentObject var store: AppStore
     let item: MediaItem
+    @State private var altURL: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             ZStack(alignment: .bottom) {
                 Theme.card
-                RemoteImage(url: item.logo, contentMode: .fill, maxPixel: ImageSize.poster,
-                            placeholder: item.kind == .series ? "play.rectangle.on.rectangle" : "film")
+                RemoteImage(url: altURL ?? item.logo, contentMode: .fill, maxPixel: ImageSize.poster,
+                            placeholder: item.kind == .series ? "play.rectangle.on.rectangle" : "film",
+                            onFailure: { loadFallback() })
+                    .id(altURL ?? item.logo ?? item.id)
                 if let p = store.displayProgress(item), p > 0 {
                     LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .center, endPoint: .bottom)
                     ProgressBar(fraction: p).frame(height: 4).padding(.horizontal, 8).padding(.bottom, 7)
@@ -201,6 +204,12 @@ struct PosterCard: View {
             Text(item.name).font(.caption.weight(.medium)).lineLimit(2).foregroundStyle(.white)
                 .frame(height: 30, alignment: .topLeading)
         }
+        .task(id: item.id) { if item.logo == nil { loadFallback() } }
+    }
+
+    private func loadFallback() {
+        guard altURL == nil, item.kind == .movie else { return }
+        Task { if let u = await store.fallbackCover(for: item) { altURL = u } }
     }
 }
 

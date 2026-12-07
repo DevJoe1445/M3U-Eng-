@@ -372,6 +372,15 @@ struct SettingsView: View {
                             }
                             .rowStyle()
                         }
+                        NavigationLink { CoverDiagnosticsView() } label: {
+                            HStack {
+                                Image(systemName: "stethoscope").foregroundStyle(Theme.accent)
+                                Text("Diagnóstico de capas")
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.textDim)
+                            }
+                            .rowStyle()
+                        }
                         infoRow("Versão", DeviceIdentity.appVersion)
                     }
 
@@ -451,5 +460,69 @@ struct AboutView: View {
         }
         .navigationTitle("Sobre o App")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// Testa algumas capas e mostra o motivo de cada falha (para enviar print ao suporte).
+struct CoverDiagnosticsView: View {
+    @EnvironmentObject var store: AppStore
+    @State private var rows: [(String, String, String)] = []
+    @State private var running = false
+
+    var body: some View {
+        ZStack {
+            ScreenBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Button {
+                        Task { await run() }
+                    } label: {
+                        HStack { Image(systemName: "play.fill"); Text(running ? "Testando..." : "Testar capas") }
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(running)
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(r.0).font(.caption.bold()).foregroundStyle(Theme.accent)
+                                Spacer()
+                                Text(r.2).font(.caption.bold()).foregroundStyle(r.2 == "OK" ? .green : Theme.danger)
+                            }
+                            Text(r.1).font(.system(size: 10, design: .monospaced)).foregroundStyle(Theme.textDim).lineLimit(3)
+                        }
+                        .rowStyle()
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(16)
+            }
+        }
+        .navigationTitle("Diagnóstico de capas")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func mask(_ s: String) -> String {
+        guard let x = store.xtream else { return s }
+        return s.replacingOccurrences(of: x.password, with: "***").replacingOccurrences(of: x.username, with: "***")
+    }
+
+    private func run() async {
+        guard let lib = store.library else { return }
+        running = true
+        rows = []
+        var samples: [(String, String?)] = []
+        samples += lib.allMovies.prefix(5).map { ("Filme", $0.logo) }
+        samples += lib.allLive.prefix(3).map { ("Canal", $0.logo) }
+        samples += lib.allSeries.prefix(2).map { ("Série", $0.logo) }
+        for (kind, url) in samples {
+            guard let url else { rows.append((kind, "(sem link de capa)", "sem capa")); continue }
+            let r = await ImagePipeline.shared.diagnose(url)
+            rows.append((kind, mask(url), r))
+        }
+        if let m = lib.allMovies.first, let sid = m.streamId, let x = store.xtream {
+            let alts = await x.vodCovers(streamId: sid)
+            rows.append(("Detalhes do filme", alts.isEmpty ? "(sem capa nos detalhes)" : mask(alts.joined(separator: "  |  ")), alts.isEmpty ? "vazio" : "achou \(alts.count)"))
+        }
+        running = false
     }
 }

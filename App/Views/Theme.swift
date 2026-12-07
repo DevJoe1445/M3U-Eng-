@@ -65,7 +65,7 @@ final class ImagePipeline: @unchecked Sendable {
     private init() {
         let cfg = URLSessionConfiguration.default
         cfg.httpMaximumConnectionsPerHost = 8
-        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForRequest = 20
         cfg.requestCachePolicy = .returnCacheDataElseLoad
         cfg.urlCache = URLCache(memoryCapacity: 8 * 1024 * 1024, diskCapacity: 40 * 1024 * 1024)
         cfg.httpAdditionalHeaders = ["User-Agent": "DiamondTV/1.0 (iOS)"]
@@ -89,10 +89,9 @@ final class ImagePipeline: @unchecked Sendable {
         let session = self.session
         let task = Task.detached(priority: .userInitiated) { () -> UIImage? in
             if let d = try? Data(contentsOf: file), let img = Self.downsample(d, maxPixel) { return img }
-            guard let u = AppStore.makeURL(url) else { return nil }
-            guard let (data, resp) = try? await session.data(from: u) else { return nil }
-            if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { return nil }
-            guard let img = Self.downsample(data, maxPixel), let cg = img.cgImage else { return nil }
+            guard let data = await Self.fetch(url, session: session).data,
+                  let img = Self.downsample(data, maxPixel) ?? UIImage(data: data).flatMap({ Self.redraw($0, maxPixel) }),
+                  let cg = img.cgImage else { return nil }
             let alpha: [CGImageAlphaInfo] = [.first, .last, .premultipliedFirst, .premultipliedLast]
             let enc = alpha.contains(cg.alphaInfo) ? img.pngData() : img.jpegData(compressionQuality: 0.85)
             try? enc?.write(to: file, options: .atomic)
@@ -127,6 +126,86 @@ final class ImagePipeline: @unchecked Sendable {
         return total / 1_048_576
     }
 
+    static let browserUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+
+    /// Conserta links de capa incompletos (sem http, caminho do TMDB, barras escapadas).
+    static func normalize(_ raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\/", with: "/")
+        if s.isEmpty || s.lowercased() == "null" { return nil }
+        if s.hasPrefix("//") { s = "https:" + s }
+        else if s.hasPrefix("/") { s = "https://image.tmdb.org/t/p/w342" + s }
+        else if !s.lowercased().hasPrefix("http") { s = "http://" + s }
+        return s
+    }
+
+    /// Variacoes para tentar: o link, o mesmo com http/https trocado.
+    static func candidates(_ raw: String) -> [URL] {
+        guard let s = normalize(raw), let u = AppStore.makeURL(s) else { return [] }
+        var list = [u]
+        if var c = URLComponents(url: u, resolvingAgainstBaseURL: false) {
+            c.scheme = (c.scheme == "https") ? "http" : "https"
+            if let alt = c.url { list.append(alt) }
+        }
+        return list
+    }
+
+    /// Baixa a imagem tentando jeitos diferentes. Devolve os dados ou o motivo da falha.
+    static func fetch(_ raw: String, session: URLSession) async -> (data: Data?, reason: String) {
+        let urls = candidates(raw)
+        if urls.isEmpty { return (nil, "link vazio/inválido") }
+        var reason = ""
+        for u in urls {
+            for attempt in 0..<2 {
+                var req = URLRequest(url: u, timeoutInterval: attempt == 0 ? 12 : 20)
+                req.setValue("image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5", forHTTPHeaderField: "Accept")
+                if attempt == 1 {
+                    req.setValue(browserUA, forHTTPHeaderField: "User-Agent")
+                    if let host = u.host { req.setValue("\(u.scheme ?? "http")://\(host)/", forHTTPHeaderField: "Referer") }
+                }
+                do {
+                    let (data, resp) = try await session.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 200
+                    guard (200..<300).contains(code) else { reason = "HTTP \(code)"; continue }
+                    guard data.count > 64 else { reason = "resposta vazia"; continue }
+                    if CGImageSourceCreateWithData(data as CFData, nil).flatMap({ CGImageSourceGetCount($0) > 0 ? $0 : nil }) == nil,
+                       UIImage(data: data) == nil {
+                        let head = String(data: data.prefix(40), encoding: .utf8) ?? ""
+                        reason = head.contains("<") ? "não é imagem (página HTML)" : "formato não suportado"
+                        continue
+                    }
+                    return (data, "ok")
+                } catch {
+                    let ns = error as NSError
+                    switch ns.code {
+                    case NSURLErrorTimedOut: reason = "demorou demais"
+                    case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed: reason = "site não existe"
+                    case NSURLErrorCannotConnectToHost: reason = "site fora do ar"
+                    case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate:
+                        reason = "certificado inválido"
+                    case NSURLErrorAppTransportSecurityRequiresSecureConnection: reason = "bloqueado (http)"
+                    default: reason = "erro \(ns.code)"
+                    }
+                }
+            }
+        }
+        return (nil, reason)
+    }
+
+    static func redraw(_ img: UIImage, _ maxPixel: Int) -> UIImage? {
+        let scale = min(1, CGFloat(maxPixel) / max(img.size.width, img.size.height, 1))
+        let size = CGSize(width: max(1, img.size.width * scale), height: max(1, img.size.height * scale))
+        let f = UIGraphicsImageRendererFormat()
+        f.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: f).image { _ in img.draw(in: CGRect(origin: .zero, size: size)) }
+    }
+
+    /// Para a tela de diagnostico.
+    func diagnose(_ raw: String) async -> String {
+        let r = await Self.fetch(raw, session: session)
+        if let d = r.data { return Self.downsample(d, 200) != nil || UIImage(data: d) != nil ? "OK" : "formato não suportado" }
+        return r.reason
+    }
+
     static func downsample(_ data: Data, _ maxPixel: Int) -> UIImage? {
         guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
         let opts: [CFString: Any] = [
@@ -159,11 +238,13 @@ struct RemoteImage: View {
     /// Texto para as iniciais quando nao ha imagem (nil = icone).
     var monogram: String? = nil
     var placeholder: String = "tv"
+    var onFailure: (() -> Void)? = nil
 
     @State private var image: UIImage?
     @State private var failed = false
 
-    init(url: String?, contentMode: ContentMode = .fit, maxPixel: Int = ImageSize.poster, monogram: String? = nil, placeholder: String = "tv") {
+    init(url: String?, contentMode: ContentMode = .fit, maxPixel: Int = ImageSize.poster, monogram: String? = nil, placeholder: String = "tv", onFailure: (() -> Void)? = nil) {
+        self.onFailure = onFailure
         self.url = url
         self.contentMode = contentMode
         self.maxPixel = maxPixel
@@ -195,6 +276,7 @@ struct RemoteImage: View {
             withAnimation(.easeOut(duration: 0.25)) {
                 if let img { image = img } else { failed = true }
             }
+            if img == nil { onFailure?() }
         }
     }
 }

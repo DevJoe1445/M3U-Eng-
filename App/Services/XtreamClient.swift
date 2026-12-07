@@ -199,6 +199,18 @@ struct XtreamClient {
         return result.sorted { ($0.season, $0.number) < ($1.season, $1.number) }
     }
 
+    /// Capa do filme pelos detalhes (quando a capa da lista nao abre).
+    func vodCovers(streamId: String) async -> [String] {
+        guard let any = try? await getJSON("get_vod_info", extra: [URLQueryItem(name: "vod_id", value: streamId)]),
+              let root = any as? [String: Any], let info = root["info"] as? [String: Any] else { return [] }
+        var list: [String] = []
+        for k in ["movie_image", "cover_big", "cover"] {
+            if let v = nonEmpty(jstr(info[k])) { list.append(v) }
+        }
+        if let arr = info["backdrop_path"] as? [Any], let first = arr.first, let v = nonEmpty(jstr(first)) { list.append(v) }
+        return list
+    }
+
     func shortEPG(streamId: String) async throws -> [EPGEntry] {
         let any = try await getJSON("get_short_epg", extra: [URLQueryItem(name: "stream_id", value: streamId),
                                                              URLQueryItem(name: "limit", value: "3")])

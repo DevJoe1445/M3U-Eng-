@@ -354,6 +354,23 @@ final class AppStore: ObservableObject {
         return (try? await x.shortEPG(streamId: sid)) ?? []
     }
 
+    private var coverCache: [String: String] = [:]
+    private var coverMisses = Set<String>()
+
+    /// Capa alternativa para filme cuja capa da lista falhou.
+    func fallbackCover(for item: MediaItem) async -> String? {
+        if let c = coverCache[item.id] { return c }
+        guard item.kind == .movie, !coverMisses.contains(item.id), let sid = item.streamId, let x = xtream else { return nil }
+        coverMisses.insert(item.id)
+        for url in await x.vodCovers(streamId: sid) where url != item.logo {
+            if await ImagePipeline.shared.image(url, maxPixel: ImageSize.poster) != nil {
+                coverCache[item.id] = url
+                return url
+            }
+        }
+        return nil
+    }
+
     func clearImageCache() {
         ImagePipeline.shared.clear()
         URLCache.shared.removeAllCachedResponses()

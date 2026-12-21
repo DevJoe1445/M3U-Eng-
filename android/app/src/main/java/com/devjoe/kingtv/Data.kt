@@ -43,6 +43,17 @@ object SupabaseActivation {
         }
     }
 
+    /** Login cadastrado pelo revendedor para este aparelho (null se não houver). */
+    fun login(mac: String): Source? {
+        val baseUrl = BuildConfig.SUPABASE_URL.trimEnd('/')
+        val key = BuildConfig.SUPABASE_ANON_KEY
+        val result = rpc(baseUrl, key, "get_device_login", JSONObject().put("p_device_id", mac))
+        val row = (result as? JSONArray)?.optJSONObject(0) ?: return null
+        val dns = row.optString("dns"); val user = row.optString("username"); val pass = row.optString("password")
+        if (dns.isBlank() || user.isBlank() || pass.isBlank()) return null
+        return Source(dns, user, pass, service = row.optString("label").ifBlank { "Servidor" })
+    }
+
     private fun rpc(baseUrl: String, key: String, function: String, body: JSONObject): Any {
         val conn = URL("$baseUrl/rest/v1/rpc/$function").openConnection() as HttpURLConnection
         try {
@@ -99,7 +110,17 @@ data class Item(
 
 data class Category(val name: String, val items: List<Item>)
 
-data class Episode(val title: String, val season: Int, val number: Int, val url: String)
+data class Episode(
+    val title: String, val season: Int, val number: Int, val url: String,
+    val plot: String? = null, val duration: String? = null,
+)
+
+/** Detalhes de filme/série (sinopse etc.), quando o servidor informa. */
+data class Info(
+    val plot: String? = null, val genre: String? = null, val year: String? = null,
+    val rating: String? = null, val duration: String? = null,
+    val director: String? = null, val cast: String? = null, val backdrop: String? = null,
+)
 
 data class Library(
     val live: List<Category>,
@@ -246,7 +267,37 @@ class Xtream(server: String, user: String, pass: String) {
         )
     }
 
-    fun episodes(seriesId: Int): List<Episode> {
+    private fun infoFrom(o: JSONObject?): Info? {
+        o ?: return null
+        fun str(vararg keys: String): String? = keys.firstNotNullOfOrNull { k ->
+            o.optString(k).trim().takeIf { it.isNotBlank() && it != "null" }
+        }
+        val backdrop = when (val bp = o.opt("backdrop_path")) {
+            is JSONArray -> bp.optString(0)
+            is String -> bp
+            else -> null
+        }?.takeIf { it.isNotBlank() && it != "null" }
+        val rating = str("rating", "rating_5based")?.takeIf { (it.toDoubleOrNull() ?: 0.0) > 0.0 }
+        val info = Info(
+            plot = str("plot", "description"),
+            genre = str("genre"),
+            year = str("releasedate", "releaseDate", "release_date", "year")?.let { Regex("\\d{4}").find(it)?.value },
+            rating = rating,
+            duration = str("duration", "episode_run_time")?.takeIf { it != "00:00:00" && it != "0" },
+            director = str("director"),
+            cast = str("cast"),
+            backdrop = backdrop,
+        )
+        return info.takeIf { it != Info() }
+    }
+
+    fun vodInfo(streamId: String): Info? = try {
+        infoFrom(JSONObject(api("get_vod_info", "&vod_id=$streamId")).optJSONObject("info"))
+    } catch (_: Exception) {
+        null
+    }
+
+    fun seriesDetail(seriesId: Int): Pair<Info?, List<Episode>> {
         val root = JSONObject(api("get_series_info", "&series_id=$seriesId"))
         val result = mutableListOf<Episode>()
         fun add(seasonKey: String, list: JSONArray?) {
@@ -255,9 +306,12 @@ class Xtream(server: String, user: String, pass: String) {
                 val season = e.optString("season").toIntOrNull() ?: seasonKey.toIntOrNull() ?: 1
                 val num = e.optString("episode_num").toIntOrNull() ?: (result.size + 1)
                 val ext = e.optString("container_extension").ifBlank { "mp4" }
+                val inf = e.optJSONObject("info")
                 result += Episode(
                     e.optString("title").ifBlank { "Episódio $num" }, season, num,
-                    "$base/series/$eu/$ep/$id.$ext"
+                    "$base/series/$eu/$ep/$id.$ext",
+                    plot = inf?.optString("plot")?.takeIf { it.isNotBlank() && it != "null" },
+                    duration = inf?.optString("duration")?.takeIf { it.isNotBlank() && it != "null" && it != "00:00:00" },
                 )
             }
         }
@@ -265,7 +319,7 @@ class Xtream(server: String, user: String, pass: String) {
             is JSONObject -> eps.keys().forEach { add(it, eps.optJSONArray(it)) }
             is JSONArray -> for (i in 0 until eps.length()) add("${i + 1}", eps.optJSONArray(i))
         }
-        return result.sortedWith(compareBy({ it.season }, { it.number }))
+        return infoFrom(root.optJSONObject("info")) to result.sortedWith(compareBy({ it.season }, { it.number }))
     }
 }
 
@@ -371,9 +425,16 @@ fun loadLibrary(source: Source): Library {
     return M3U.load(source.m3u)
 }
 
-fun loadEpisodes(source: Source, library: Library, item: Item): List<Episode> {
-    library.m3uEpisodes[item.id]?.let { return it }
-    val id = item.seriesId ?: return emptyList()
-    val xtream = if (source.isXtream) Xtream(source.server, source.user, source.pass) else Xtream.fromM3U(source.m3u)
-    return xtream?.episodes(id) ?: emptyList()
+private fun xtreamOf(source: Source): Xtream? =
+    if (source.isXtream) Xtream(source.server, source.user, source.pass) else Xtream.fromM3U(source.m3u)
+
+fun loadSeriesDetail(source: Source, library: Library, item: Item): Pair<Info?, List<Episode>> {
+    library.m3uEpisodes[item.id]?.let { return null to it }
+    val id = item.seriesId ?: return null to emptyList()
+    return xtreamOf(source)?.seriesDetail(id) ?: (null to emptyList())
+}
+
+fun loadMovieInfo(source: Source, item: Item): Info? {
+    if (!item.id.startsWith("v")) return null
+    return xtreamOf(source)?.vodInfo(item.id.substring(1))
 }

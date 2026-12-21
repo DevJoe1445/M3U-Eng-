@@ -17,8 +17,13 @@ private struct DeviceLicense: Decodable, Identifiable {
     let created_at: String
     let note: String?
     let last_seen_at: String?
+    let login_label: String?
+    let login_dns: String?
+    let login_user: String?
+    let login_pass: String?
 
     var id: String { device_id }
+    var hasLogin: Bool { !(login_user ?? "").isEmpty && !(login_dns ?? "").isEmpty }
 }
 
 private struct ServiceItem: Decodable, Identifiable {
@@ -142,6 +147,27 @@ private final class AdminModel: ObservableObject {
         }
     }
 
+    func setLogin(mac: String, label: String, dns: String, user: String, pass: String) async {
+        guard let token = accessToken else { return }
+        isLoading = true
+        defer { isLoading = false }
+        let body: [String: String] = [
+            "p_device_id": mac, "p_label": label, "p_dns": dns, "p_user": user, "p_pass": pass,
+        ]
+        do {
+            let data = try JSONSerialization.data(withJSONObject: body)
+            _ = try await request(
+                path: "/rest/v1/rpc/admin_set_device_login",
+                method: "POST",
+                body: data,
+                token: token
+            )
+            await loadDevices()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     func setAccess(for device: DeviceLicense, action: String, period: String? = nil) async {
         await setAccess(mac: device.device_id, action: action, period: period)
     }
@@ -205,6 +231,7 @@ private enum AdminError: LocalizedError {
 }
 
 private struct AdminRootView: View {
+    @State private var loginDevice: DeviceLicense?
     @StateObject private var model = AdminModel()
     @State private var email = ""
     @State private var password = ""
@@ -328,6 +355,17 @@ private struct AdminRootView: View {
                         periodButton("6 meses", "6_months", device)
                         periodButton("1 ano", "1_year", device)
                     }
+                    Button {
+                        loginDevice = device
+                    } label: {
+                        Label(
+                            device.hasLogin
+                                ? "Login: \(device.login_user ?? "") · \(device.login_label ?? "Servidor")"
+                                : "Cadastrar login do cliente",
+                            systemImage: "person.badge.key"
+                        )
+                    }
+                    .font(.caption.weight(.semibold))
                     Button(
                         device.status == "blocked" ? "Desbloquear aparelho" : "Bloquear aparelho",
                         role: device.status == "blocked" ? nil : .destructive
@@ -349,6 +387,9 @@ private struct AdminRootView: View {
                 }
                 .padding(.vertical, 6)
             }
+        }
+        .sheet(item: $loginDevice) { device in
+            DeviceLoginEditor(model: model, device: device)
         }
         .searchable(text: $searchQuery, prompt: "Buscar MAC")
         .overlay(alignment: .top) {
@@ -483,5 +524,95 @@ private struct ServicesView: View {
         name = service?.name ?? ""
         dns = service?.dns ?? ""
         showEditor = true
+    }
+}
+
+
+private struct DeviceLoginEditor: View {
+    @ObservedObject var model: AdminModel
+    let device: DeviceLicense
+    @Environment(\.dismiss) private var dismiss
+    @State private var label = ""
+    @State private var dns = ""
+    @State private var user = ""
+    @State private var pass = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Aparelho") {
+                    Text(device.device_id)
+                        .font(.system(.body, design: .monospaced).weight(.semibold))
+                }
+                if !model.services.isEmpty {
+                    Section("Usar serviço cadastrado") {
+                        ForEach(model.services) { service in
+                            Button {
+                                label = service.name
+                                dns = service.dns
+                            } label: {
+                                HStack {
+                                    Text(service.name)
+                                    Spacer()
+                                    if dns == service.dns { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                }
+                Section("Login do cliente") {
+                    TextField("Nome do serviço (opcional)", text: $label)
+                    TextField("DNS / servidor", text: $dns)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                    TextField("Usuário", text: $user)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Senha", text: $pass)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                Section {
+                    Text("Quando o aparelho estiver ativo, o app da TV entra sozinho com esses dados.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if device.hasLogin {
+                    Section {
+                        Button("Remover login", role: .destructive) {
+                            Task {
+                                await model.setLogin(mac: device.device_id, label: "", dns: "", user: "", pass: "")
+                                dismiss()
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Login automático")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancelar") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Salvar") {
+                        Task {
+                            await model.setLogin(mac: device.device_id, label: label, dns: dns, user: user, pass: pass)
+                            dismiss()
+                        }
+                    }
+                    .disabled(dns.trimmingCharacters(in: .whitespaces).isEmpty
+                        || user.trimmingCharacters(in: .whitespaces).isEmpty
+                        || pass.trimmingCharacters(in: .whitespaces).isEmpty
+                        || model.isLoading)
+                }
+            }
+            .onAppear {
+                label = device.login_label ?? ""
+                dns = device.login_dns ?? ""
+                user = device.login_user ?? ""
+                pass = device.login_pass ?? ""
+            }
+            .task { await model.loadServices() }
+        }
     }
 }

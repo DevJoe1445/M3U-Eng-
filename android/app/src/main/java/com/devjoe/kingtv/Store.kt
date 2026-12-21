@@ -32,6 +32,12 @@ object Store {
     private val history = mutableStateMapOf<String, Watch>()
     val favorites = mutableStateListOf<Item>()
 
+    /** Canais bloqueados com senha (controle parental). */
+    val locked = mutableStateListOf<Item>()
+
+    /** Canais já liberados com a senha enquanto o player está aberto. */
+    val sessionUnlocked = mutableSetOf<String>()
+
     fun init(context: Context) {
         if (::appContext.isInitialized) return
         appContext = context.applicationContext
@@ -46,6 +52,16 @@ object Store {
                     o.optBoolean("watched"), o.optLong("at")
                 )
                 history[w.key] = w
+            }
+        }
+        runCatching {
+            val arr = JSONArray(p.getString("locked", "[]"))
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                locked += Item(
+                    o.getString("id"), o.getString("name"), o.optString("logo").ifBlank { null },
+                    o.optString("url").ifBlank { null }, Kind.valueOf(o.getString("kind")), null
+                )
             }
         }
         runCatching {
@@ -96,6 +112,23 @@ object Store {
         )
         persistHistory()
     }
+
+    fun isLocked(key: String): Boolean = locked.any { it.key == key }
+    fun requiresPin(key: String): Boolean = isLocked(key) && key !in sessionUnlocked
+
+    fun toggleLock(item: Item) {
+        val i = locked.indexOfFirst { it.key == item.key }
+        if (i >= 0) locked.removeAt(i) else locked.add(item)
+        val arr = JSONArray()
+        locked.forEach {
+            arr.put(JSONObject().put("id", it.id).put("name", it.name).put("logo", it.logo ?: "").put("url", it.url ?: "").put("kind", it.kind.name))
+        }
+        prefs().edit().putString("locked", arr.toString()).apply()
+    }
+
+    fun checkPin(pin: String): Boolean = pin == (prefs().getString("pin", null) ?: "0000")
+    fun pinIsDefault(): Boolean = !prefs().getBoolean("pin_changed", false)
+    fun setPin(pin: String) { prefs().edit().putString("pin", pin).putBoolean("pin_changed", true).apply() }
 
     fun isFavorite(item: Item): Boolean = favorites.any { it.key == item.key }
 

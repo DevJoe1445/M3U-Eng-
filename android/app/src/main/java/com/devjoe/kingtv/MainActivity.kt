@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
 // ---------------------------------------------------------------- Estado do app
 
 private sealed interface Screen {
+    data object Splash : Screen
     data object Activation : Screen
     data object Login : Screen
     data object Loading : Screen
@@ -125,11 +126,15 @@ private fun friendly(e: Exception): String = when {
 private fun App(mac: String) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var screen by remember { mutableStateOf<Screen>(Screen.Activation) }
-    var activation by remember { mutableStateOf<Activation?>(null) }
+    // Se o aparelho já estava ativo e há lista salva, abre direto carregando; a conferência roda em segundo plano.
+    val cachedActivation = remember { ActivationCache.load(context)?.takeIf { it.isValid } }
+    var source by remember { mutableStateOf(Source.load(context)) }
+    var screen by remember {
+        mutableStateOf<Screen>(if (cachedActivation != null && !source.isEmpty) Screen.Loading else Screen.Splash)
+    }
+    var activation by remember { mutableStateOf<Activation?>(cachedActivation) }
     var activationMessage by remember { mutableStateOf("Verificando...") }
     var checking by remember { mutableStateOf(true) }
-    var source by remember { mutableStateOf(Source.load(context)) }
     var library by remember { mutableStateOf<Library?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
 
@@ -167,7 +172,7 @@ private fun App(mac: String) {
                 autoLogin = true
             }
         }
-        if (valid && (screen == Screen.Activation || autoLogin)) screen = if (source.isEmpty) Screen.Login else Screen.Loading
+        if (valid && (screen == Screen.Activation || screen == Screen.Splash || autoLogin)) screen = if (source.isEmpty) Screen.Login else Screen.Loading
         if (!valid) screen = Screen.Activation
     }
 
@@ -192,6 +197,11 @@ private fun App(mac: String) {
     }
 
     when (screen) {
+        Screen.Splash, Screen.Loading -> Centered {
+            Logo(170.dp)
+            Spacer(Modifier.height(18.dp))
+            CircularProgressIndicator(Modifier.size(30.dp), color = Accent, strokeWidth = 3.dp)
+        }
         Screen.Activation -> ActivationScreen(mac, activationMessage, activation, checking) {
             scope.launch { checkActivation() }
         }
@@ -201,13 +211,6 @@ private fun App(mac: String) {
             Source.save(context, newSource)
             source = newSource
             screen = Screen.Loading
-        }
-        Screen.Loading -> Centered {
-            Logo(150.dp)
-            Spacer(Modifier.height(14.dp))
-            CircularProgressIndicator(Modifier.size(28.dp), color = Accent, strokeWidth = 3.dp)
-            Spacer(Modifier.height(16.dp))
-            Text("Carregando sua lista...", fontSize = 16.sp, color = Dim)
         }
         Screen.Browse -> library?.let { lib ->
             BrowseScreen(
@@ -256,17 +259,7 @@ private fun ActivationScreen(mac: String, title: String, activation: Activation?
                 )
             }
             Spacer(Modifier.height(22.dp))
-            val ctx = LocalContext.current
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TvButton(if (checking) "Verificando..." else "Verificar ativação", primary = true, focusRequester = focus, onClick = onRetry)
-                TvButton("Compartilhar MAC") {
-                    val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(android.content.Intent.EXTRA_TEXT, "MAC do meu King TV: $mac")
-                    }
-                    ctx.startActivity(android.content.Intent.createChooser(send, "Enviar MAC").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-                }
-            }
+            TvButton(if (checking) "Verificando..." else "Verificar ativação", primary = true, focusRequester = focus, onClick = onRetry)
             Spacer(Modifier.height(10.dp))
             Box(Modifier.height(22.dp), contentAlignment = Alignment.Center) {
                 if (checking) CircularProgressIndicator(Modifier.size(18.dp), color = Accent, strokeWidth = 2.dp)

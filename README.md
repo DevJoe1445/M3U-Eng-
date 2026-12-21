@@ -22,6 +22,35 @@ O build roda no GitHub Actions (Mac na nuvem) — não precisa de Mac nem de con
 
 Se o build falhar, o log fica na release **build-log**.
 
+## King TV para Android TV
+
+O projeto Android fica em `android/`, com interface horizontal navegável pelo controle remoto e tela inicial de ativação. O código do aparelho é um UUID persistido na instalação; não é o MAC físico, que o Android moderno pode ocultar ou aleatorizar. Reinstalar ou limpar os dados gera um código novo.
+
+Configure `android/local.properties` (não versionado):
+
+```properties
+supabase.url=https://SEU-PROJETO.supabase.co
+supabase.anonKey=SUA_CHAVE_ANON
+```
+
+Compile com Gradle 8.9, Android SDK 35 e Java 17:
+
+```powershell
+gradle -p android assembleDebug
+```
+
+## Ativação e app iOS administrativo
+
+O backend do Supabase está em `supabase/migrations/`. Vincule o CLI ao projeto e aplique a migration com `supabase db push`. Crie um usuário administrativo no Supabase Auth e autorize-o:
+
+```sql
+insert into public.activation_admins (user_id) values ('UUID_DO_USUARIO_AUTH');
+```
+
+Configure `SUPABASE_URL` e `SUPABASE_ANON_KEY` nas build settings do target `KingTVAdmin` ou nos secrets homônimos do GitHub Actions (a chave anon é pública; nunca coloque a service-role key nos apps). Gere o projeto com `xcodegen generate` e compile o scheme `KingTVAdmin`. O painel lista os dispositivos que abriram o King TV, ativa por 1 dia, 7 dias, 1 mês ou 1 ano, soma renovações à validade vigente e bloqueia aparelhos. As operações administrativas são verificadas no Postgres por `activation_admins`.
+
+O fluxo de licenciamento é implementado ponta a ponta. A reprodução IPTV (M3U/Xtream), que existe na versão iOS atual, ainda precisa ser portada para Android antes de a TV mostrar canais após a ativação.
+
 ## Projeto
 O `.xcodeproj` é gerado pelo [XcodeGen](https://github.com/yonaskolb/XcodeGen) a partir do `project.yml`
 (`xcodegen generate`). Ícone e logo: `python tools/make_icons.py <logo.png> App/Resources/Assets.xcassets`.

@@ -5,5 +5,7 @@ DerivedData/
 Payload/
 *.ipa
 IPA/
+.env
+android/local.properties
 .DS_Store
 xcuserdata/

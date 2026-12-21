@@ -15,8 +15,16 @@ private struct DeviceLicense: Decodable, Identifiable {
     let status: String
     let expires_at: String?
     let created_at: String
+    let note: String?
+    let last_seen_at: String?
 
     var id: String { device_id }
+}
+
+private struct ServiceItem: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let dns: String
 }
 
 private struct AuthResponse: Decodable {
@@ -26,6 +34,7 @@ private struct AuthResponse: Decodable {
 @MainActor
 private final class AdminModel: ObservableObject {
     @Published var devices: [DeviceLicense] = []
+    @Published var services: [ServiceItem] = []
     @Published var isLoading = false
     @Published var errorMessage: String?
     @Published var isSignedIn = false
@@ -55,6 +64,7 @@ private final class AdminModel: ObservableObject {
             accessToken = try JSONDecoder().decode(AuthResponse.self, from: data).access_token
             isSignedIn = true
             await loadDevices()
+            await loadServices()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -77,11 +87,71 @@ private final class AdminModel: ObservableObject {
         }
     }
 
-    func setAccess(for device: DeviceLicense, action: String, period: String? = nil) async {
+    func loadServices() async {
         guard let token = accessToken else { return }
         isLoading = true
         defer { isLoading = false }
-        var body: [String: String] = ["p_device_id": device.device_id, "p_action": action]
+        do {
+            let data = try await request(
+                path: "/rest/v1/rpc/admin_list_services",
+                method: "POST",
+                body: Data("{}".utf8),
+                token: token
+            )
+            services = try JSONDecoder().decode([ServiceItem].self, from: data)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func saveService(id: String?, name: String, dns: String) async {
+        guard let token = accessToken else { return }
+        isLoading = true
+        defer { isLoading = false }
+        var body: [String: Any] = ["p_name": name, "p_dns": dns]
+        body["p_id"] = id ?? NSNull()
+        do {
+            let data = try JSONSerialization.data(withJSONObject: body)
+            _ = try await request(
+                path: "/rest/v1/rpc/admin_save_service",
+                method: "POST",
+                body: data,
+                token: token
+            )
+            await loadServices()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func deleteService(_ service: ServiceItem) async {
+        guard let token = accessToken else { return }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let data = try JSONSerialization.data(withJSONObject: ["p_id": service.id])
+            _ = try await request(
+                path: "/rest/v1/rpc/admin_delete_service",
+                method: "POST",
+                body: data,
+                token: token
+            )
+            await loadServices()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func setAccess(for device: DeviceLicense, action: String, period: String? = nil) async {
+        await setAccess(mac: device.device_id, action: action, period: period)
+    }
+
+    func setAccess(mac: String, action: String, period: String? = nil, note: String? = nil) async {
+        guard let token = accessToken else { return }
+        isLoading = true
+        defer { isLoading = false }
+        var body: [String: String] = ["p_device_id": mac, "p_action": action]
+        if let note { body["p_note"] = note }
         if let period { body["p_period"] = period }
         do {
             let data = try JSONSerialization.data(withJSONObject: body)
@@ -139,12 +209,19 @@ private struct AdminRootView: View {
     @State private var email = ""
     @State private var password = ""
     @State private var searchQuery = ""
+    @State private var newMac = ""
+    @State private var showAdd = false
 
     var body: some View {
         NavigationStack {
             Group {
                 if model.isSignedIn {
-                    deviceList
+                    TabView {
+                        deviceList
+                            .tabItem { Label("Aparelhos", systemImage: "tv") }
+                        ServicesView(model: model)
+                            .tabItem { Label("Serviços", systemImage: "server.rack") }
+                    }
                 } else {
                     loginForm
                 }
@@ -152,8 +229,25 @@ private struct AdminRootView: View {
             .navigationTitle("King TV Admin")
             .toolbar {
                 if model.isSignedIn {
+                    Button("Adicionar MAC") { showAdd = true }
                     Button("Atualizar") { Task { await model.loadDevices() } }
                 }
+            }
+            .alert("Adicionar MAC", isPresented: $showAdd) {
+                TextField("AA:BB:CC:DD:EE:FF", text: $newMac)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                Button("Cancelar", role: .cancel) { newMac = "" }
+                Button("Adicionar") {
+                    let mac = newMac
+                    newMac = ""
+                    Task {
+                        await model.setAccess(mac: mac, action: "note")
+                        await model.loadDevices()
+                    }
+                }
+            } message: {
+                Text("Cadastre o MAC mostrado na TV para ativá-lo.")
             }
             .alert("Não foi possível concluir", isPresented: Binding(
                 get: { model.errorMessage != nil },
@@ -192,7 +286,7 @@ private struct AdminRootView: View {
                 VStack(spacing: 10) {
                     Label("Nenhum aparelho", systemImage: "tv")
                         .font(.headline)
-                    Text("Os códigos aparecerão quando as TVs se conectarem.")
+                    Text("Os MACs aparecem quando as TVs abrem o King TV.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -211,6 +305,10 @@ private struct AdminRootView: View {
                         periodButton("1 dia", "1_day", device)
                         periodButton("7 dias", "7_days", device)
                         periodButton("1 mês", "1_month", device)
+                    }
+                    HStack {
+                        periodButton("3 meses", "3_months", device)
+                        periodButton("6 meses", "6_months", device)
                         periodButton("1 ano", "1_year", device)
                     }
                     Button(
@@ -226,20 +324,30 @@ private struct AdminRootView: View {
                     }
                     .font(.caption.weight(.semibold))
                     .disabled(model.isLoading)
+                    Button("Remover da lista", role: .destructive) {
+                        Task { await model.setAccess(for: device, action: "delete") }
+                    }
+                    .font(.caption)
+                    .disabled(model.isLoading)
                 }
                 .padding(.vertical, 6)
             }
         }
-        .searchable(text: $searchQuery, prompt: "Código do aparelho")
+        .searchable(text: $searchQuery, prompt: "Buscar MAC")
         .overlay(alignment: .top) {
             if model.isLoading { ProgressView().padding() }
         }
-
-        private var filteredDevices: [DeviceLicense] {
-            guard !searchQuery.isEmpty else { return model.devices }
-            return model.devices.filter { $0.device_id.localizedCaseInsensitiveContains(searchQuery) }
-        }
         .refreshable { await model.loadDevices() }
+    }
+
+    private var filteredDevices: [DeviceLicense] {
+        let q = searchQuery.filter { $0.isHexDigit }.uppercased()
+        guard !searchQuery.isEmpty else { return model.devices }
+        return model.devices.filter {
+            $0.device_id.localizedCaseInsensitiveContains(searchQuery)
+                || (!q.isEmpty && $0.device_id.replacingOccurrences(of: ":", with: "").contains(q))
+                || ($0.note ?? "").localizedCaseInsensitiveContains(searchQuery)
+        }
     }
 
     private func periodButton(_ title: String, _ period: String, _ device: DeviceLicense) -> some View {
@@ -281,5 +389,79 @@ private struct AdminRootView: View {
         case "blocked": return "nosign"
         default: return "clock"
         }
+    }
+}
+
+
+private struct ServicesView: View {
+    @ObservedObject var model: AdminModel
+    @State private var editing: ServiceItem?
+    @State private var showEditor = false
+    @State private var name = ""
+    @State private var dns = ""
+
+    var body: some View {
+        List {
+            Section(footer: Text("Estes serviços aparecem no app da TV para o cliente escolher e entrar com usuário e senha.")) {
+                if model.services.isEmpty && !model.isLoading {
+                    Text("Nenhum serviço cadastrado.").foregroundStyle(.secondary)
+                }
+                ForEach(model.services) { service in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(service.name).font(.headline)
+                        Text(service.dns)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { open(service) }
+                    .swipeActions {
+                        Button("Apagar", role: .destructive) {
+                            Task { await model.deleteService(service) }
+                        }
+                    }
+                }
+            }
+        }
+        .toolbar {
+            Button("Novo serviço") { open(nil) }
+        }
+        .refreshable { await model.loadServices() }
+        .sheet(isPresented: $showEditor) {
+            NavigationStack {
+                Form {
+                    TextField("Nome (ex: King Premium)", text: $name)
+                    TextField("DNS (ex: http://servidor.com:8080)", text: $dns)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                }
+                .navigationTitle(editing == nil ? "Novo serviço" : "Editar serviço")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancelar") { showEditor = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Salvar") {
+                            let id = editing?.id
+                            let n = name
+                            let d = dns
+                            showEditor = false
+                            Task { await model.saveService(id: id, name: n, dns: d) }
+                        }
+                        .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty
+                                  || dns.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+    }
+
+    private func open(_ service: ServiceItem?) {
+        editing = service
+        name = service?.name ?? ""
+        dns = service?.dns ?? ""
+        showEditor = true
     }
 }

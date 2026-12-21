@@ -12,6 +12,20 @@ if (localPropertiesFile.exists()) {
     localPropertiesFile.inputStream().use { localProperties.load(it) }
 }
 
+val envValues = rootProject.file("../.env").takeIf { it.isFile }?.readLines()
+    ?.filterNot { it.isBlank() || it.trimStart().startsWith("#") }
+    ?.map { it.substringAfter("=", it).trim().trim('"', '\'') }
+    .orEmpty()
+val envSupabaseUrl = envValues.firstOrNull { it.contains("https://") && it.contains(".supabase.co") }
+    ?.let { it.substring(it.indexOf("https://")).substringBefore("/rest/v1").trimEnd('/') }
+val envPublishableKey = envValues.firstOrNull { it.startsWith("sb_publishable_") }
+
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("keystore.properties")
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
+}
+
 fun escapedBuildConfig(value: String): String =
     "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
@@ -23,18 +37,46 @@ android {
         applicationId = "com.devjoe.kingtv"
         minSdk = 23
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
         buildConfigField(
             "String",
             "SUPABASE_URL",
-            escapedBuildConfig(localProperties.getProperty("supabase.url", System.getenv("SUPABASE_URL") ?: ""))
+            escapedBuildConfig(
+                localProperties.getProperty("supabase.url")
+                    ?: System.getenv("SUPABASE_URL")
+                    ?: envSupabaseUrl
+                    ?: ""
+            )
         )
         buildConfigField(
             "String",
             "SUPABASE_ANON_KEY",
-            escapedBuildConfig(localProperties.getProperty("supabase.anonKey", System.getenv("SUPABASE_ANON_KEY") ?: ""))
+            escapedBuildConfig(
+                localProperties.getProperty("supabase.anonKey")
+                    ?: System.getenv("SUPABASE_ANON_KEY")
+                    ?: envPublishableKey
+                    ?: ""
+            )
         )
+    }
+
+    signingConfigs {
+        if (keystorePropertiesFile.exists()) {
+            create("release") {
+                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+        }
     }
 
     buildFeatures {
@@ -58,4 +100,8 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-ui:1.5.1")
+    implementation("io.coil-kt:coil-compose:2.7.0")
 }

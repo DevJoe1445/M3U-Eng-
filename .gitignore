@@ -12,3 +12,7 @@ android/**/build/
 *.apk
 .DS_Store
 xcuserdata/
+android/keystore.properties
+android/keystore/
+*.jks
+dist/

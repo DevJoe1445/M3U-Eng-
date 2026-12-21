@@ -47,6 +47,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,7 +74,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,6 +86,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Store.init(this)
+        Perf.init(this)
+        if (Perf.low) {
+            // Cache de imagens enxuto em aparelhos com pouca memória.
+            coil.Coil.setImageLoader(
+                coil.ImageLoader.Builder(this)
+                    .memoryCache { coil.memory.MemoryCache.Builder(this).maxSizePercent(0.12).build() }
+                    .allowRgb565(true).crossfade(false).build()
+            )
+        }
+        val bootPrefs = getSharedPreferences("king_tv_boot", Context.MODE_PRIVATE)
+        BootGuard.fails = bootPrefs.getInt("fails", 0)
+        bootPrefs.edit().putInt("fails", BootGuard.fails + 1).apply()
         val mac = DeviceMac.get(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Accent, background = Ink, surface = CardColor)) {
@@ -93,6 +108,15 @@ class MainActivity : ComponentActivity() {
 }
 
 // ---------------------------------------------------------------- Estado do app
+
+/** Se o app fechou ao carregar duas vezes seguidas, para de carregar sozinho e mostra o login. */
+private object BootGuard {
+    var fails = 0
+    fun reset(c: Context) {
+        fails = 0
+        c.getSharedPreferences("king_tv_boot", Context.MODE_PRIVATE).edit().putInt("fails", 0).apply()
+    }
+}
 
 private sealed interface Screen {
     data object Splash : Screen
@@ -115,7 +139,8 @@ private object ActivationCache {
     }
 }
 
-private fun friendly(e: Exception): String = when {
+private fun friendly(e: Throwable): String = when {
+    e is OutOfMemoryError -> "Este aparelho ficou sem memória para carregar a lista. Tente recarregar."
     e is java.net.UnknownHostException || e is java.net.ConnectException || e is java.net.SocketTimeoutException ->
         "Não foi possível conectar ao servidor. Confira a internet e tente novamente."
     e.message?.contains("inválid") == true -> e.message!!
@@ -129,14 +154,25 @@ private fun App(mac: String) {
     // Se o aparelho já estava ativo e há lista salva, abre direto carregando; a conferência roda em segundo plano.
     val cachedActivation = remember { ActivationCache.load(context)?.takeIf { it.isValid } }
     var source by remember { mutableStateOf(Source.load(context)) }
+    val guardTripped = remember { BootGuard.fails >= 2 }
+    var guardHandled by remember { mutableStateOf(false) }
     var screen by remember {
-        mutableStateOf<Screen>(if (cachedActivation != null && !source.isEmpty) Screen.Loading else Screen.Splash)
+        mutableStateOf<Screen>(
+            when {
+                guardTripped && cachedActivation != null && !source.isEmpty -> Screen.Login
+                guardTripped -> Screen.Splash
+                cachedActivation != null && !source.isEmpty -> Screen.Loading
+                else -> Screen.Splash
+            }
+        )
     }
     var activation by remember { mutableStateOf<Activation?>(cachedActivation) }
     var activationMessage by remember { mutableStateOf("Verificando...") }
     var checking by remember { mutableStateOf(true) }
     var library by remember { mutableStateOf<Library?>(null) }
-    var loadError by remember { mutableStateOf<String?>(null) }
+    var loadError by remember {
+        mutableStateOf<String?>(if (guardTripped) "O app fechou ao carregar a lista. Toque em Entrar para tentar de novo." else null)
+    }
 
     suspend fun checkActivation() {
         checking = true
@@ -172,7 +208,19 @@ private fun App(mac: String) {
                 autoLogin = true
             }
         }
-        if (valid && (screen == Screen.Activation || screen == Screen.Splash || autoLogin)) screen = if (source.isEmpty) Screen.Login else Screen.Loading
+        if (valid && (screen == Screen.Activation || screen == Screen.Splash || autoLogin)) {
+            screen = when {
+                source.isEmpty -> Screen.Login
+                // O app fechou duas vezes ao carregar: não entra sozinho de novo, abre o login.
+                guardTripped && !guardHandled -> {
+                    guardHandled = true
+                    BootGuard.reset(context)
+                    loadError = "O app fechou ao carregar a lista. Toque em Entrar para tentar de novo."
+                    Screen.Login
+                }
+                else -> Screen.Loading
+            }
+        }
         if (!valid) screen = Screen.Activation
     }
 
@@ -183,13 +231,17 @@ private fun App(mac: String) {
         }
     }
 
+    LaunchedEffect(guardTripped) {
+        if (guardTripped && screen == Screen.Login) { guardHandled = true; BootGuard.reset(context) }
+    }
     LaunchedEffect(screen) {
+        if (screen == Screen.Browse) BootGuard.reset(context)
         if (screen == Screen.Loading) {
             loadError = null
             try {
                 library = withContext(Dispatchers.IO) { loadLibrary(source) }
                 screen = Screen.Browse
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 loadError = friendly(e)
                 screen = Screen.Login
             }
@@ -546,8 +598,8 @@ private fun BrowseScreen(
                     )
                     Spacer(Modifier.height(10.dp))
                     when (section) {
-                        1, 2, 3 -> CategoryTab(section, library, contentFocus, ::open) { menuItem = it }
-                        else -> SearchTab(library, contentFocus, ::open) { menuItem = it }
+                        1, 2, 3 -> CategoryTab(section, library, source, contentFocus, ::open) { menuItem = it }
+                        else -> SearchTab(library, source, contentFocus, ::open) { menuItem = it }
                     }
                 }
             }
@@ -595,7 +647,7 @@ private fun Hero(item: Item, source: Source, focus: FocusRequester, onPlay: () -
         Modifier.fillMaxWidth().height(224.dp).clip(RoundedCornerShape(22.dp)).background(CardColor)
             .border(1.dp, Color(0x14FFFFFF), RoundedCornerShape(22.dp))
     ) {
-        val backdrop = info?.backdrop
+        val backdrop = if (Perf.low) null else info?.backdrop
         AsyncImage(backdrop ?: item.logo, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alpha = if (backdrop != null) 0.9f else 0.22f)
         Box(
             Modifier.fillMaxSize().background(
@@ -632,8 +684,12 @@ private fun Dashboard(
 ) {
     val continueItems = Store.continueWatching().map { Item(it.key, it.title, it.logo, it.key, it.kind) }
     val favorites = Store.favorites.toList()
-    val movies = remember(library) { library.movies.flatMap { it.items }.take(40) }
-    val series = remember(library) { library.series.flatMap { it.items }.take(40) }
+    val movies by produceState(emptyList<Item>(), library) {
+        value = withContext(Dispatchers.IO) { runCatching { firstItems(source, library.movies, 40) }.getOrDefault(emptyList()) }
+    }
+    val series by produceState(emptyList<Item>(), library) {
+        value = withContext(Dispatchers.IO) { runCatching { firstItems(source, library.series, 40) }.getOrDefault(emptyList()) }
+    }
     val featured = remember(movies) {
         val pool = movies.filter { it.logo != null }.take(25)
         pool.getOrNull(((System.currentTimeMillis() / 86_400_000L) % pool.size.coerceAtLeast(1)).toInt())
@@ -672,7 +728,7 @@ private fun Dashboard(
 }
 
 @Composable
-private fun CategoryTab(tab: Int, library: Library, focus: FocusRequester, onOpen: OpenFn, onMenu: (Item) -> Unit) {
+private fun CategoryTab(tab: Int, library: Library, source: Source, focus: FocusRequester, onOpen: OpenFn, onMenu: (Item) -> Unit) {
     var category by remember(tab) { mutableIntStateOf(0) }
     val categories = when (tab) {
         1 -> library.live
@@ -684,7 +740,23 @@ private fun CategoryTab(tab: Int, library: Library, focus: FocusRequester, onOpe
         return
     }
     val safe = category.coerceIn(0, categories.lastIndex)
-    val items = categories[safe].items
+    val cat = categories[safe]
+    var loaded by remember(tab, safe) { mutableStateOf<List<Item>?>(if (cat.id == null) cat.items else null) }
+    var failed by remember(tab, safe) { mutableStateOf(false) }
+    LaunchedEffect(tab, safe) {
+        if (cat.id != null) {
+            loaded = null
+            failed = false
+            try {
+                loaded = withContext(Dispatchers.IO) { loadCategoryItems(source, cat) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                failed = true
+            }
+        }
+    }
+    val items = loaded
 
     Row(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.width(210.dp).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -699,13 +771,18 @@ private fun CategoryTab(tab: Int, library: Library, focus: FocusRequester, onOpe
                             color = Color.White, fontSize = 13.sp,
                             fontWeight = if (i == safe) FontWeight.SemiBold else FontWeight.Normal
                         )
-                        Text("${c.items.size}", color = Dim, fontSize = 11.sp)
+                        if (c.id == null) Text("${c.items.size}", color = Dim, fontSize = 11.sp)
                     }
                 }
             }
         }
         Spacer(Modifier.width(18.dp))
-        if (tab == 1) {
+        if (items == null) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                if (failed) Text("Não foi possível carregar esta categoria.", color = Dim, fontSize = 14.sp)
+                else CircularProgressIndicator(Modifier.size(28.dp), color = Accent, strokeWidth = 3.dp)
+            }
+        } else if (tab == 1) {
             LazyVerticalGrid(
                 GridCells.Adaptive(138.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(6.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -728,13 +805,27 @@ private fun CategoryTab(tab: Int, library: Library, focus: FocusRequester, onOpe
 }
 
 @Composable
-private fun SearchTab(library: Library, focus: FocusRequester, onOpen: OpenFn, onMenu: (Item) -> Unit) {
+private fun SearchTab(library: Library, source: Source, focus: FocusRequester, onOpen: OpenFn, onMenu: (Item) -> Unit) {
     var query by remember { mutableStateOf("") }
-    val all = remember(library) {
-        library.live.flatMap { it.items } + library.movies.flatMap { it.items } + library.series.flatMap { it.items }
-    }
-    val results = remember(query, all) {
-        if (query.trim().length < 2) emptyList() else all.filter { it.name.contains(query.trim(), ignoreCase = true) }.take(150)
+    var results by remember { mutableStateOf(emptyList<Item>()) }
+    var searching by remember { mutableStateOf(false) }
+    val q = query.trim()
+    LaunchedEffect(q) {
+        results = emptyList()
+        searching = false
+        if (q.length >= 2) {
+            searching = true
+            delay(450)
+            val found = try {
+                withContext(Dispatchers.IO) { searchItems(source, library, q, coroutineContext[Job]) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                emptyList()
+            }
+            results = found
+            searching = false
+        }
     }
     OutlinedTextField(
         query, { query = it }, Modifier.fillMaxWidth().focusRequester(focus), singleLine = true, shape = RoundedCornerShape(14.dp),
@@ -748,8 +839,13 @@ private fun SearchTab(library: Library, focus: FocusRequester, onOpen: OpenFn, o
     )
     Spacer(Modifier.height(10.dp))
     when {
-        query.trim().length < 2 -> Text("Digite ao menos 2 letras.", color = Dim, fontSize = 14.sp)
-        results.isEmpty() -> Text("Nada encontrado para \"${query.trim()}\".", color = Dim, fontSize = 15.sp)
+        q.length < 2 -> Text("Digite ao menos 2 letras.", color = Dim, fontSize = 14.sp)
+        searching -> Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(18.dp), color = Accent, strokeWidth = 2.dp)
+            Spacer(Modifier.width(10.dp))
+            Text("Buscando...", color = Dim, fontSize = 14.sp)
+        }
+        results.isEmpty() -> Text("Nada encontrado para \"$q\".", color = Dim, fontSize = 15.sp)
         else -> LazyVerticalGrid(
             GridCells.Adaptive(118.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(6.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -883,7 +979,7 @@ private fun metaLine(info: Info?): String = listOfNotNull(
 
 @Composable
 private fun Backdrop(url: String?) {
-    if (url != null) {
+    if (url != null && !Perf.low) {
         AsyncImage(url, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop, alpha = 0.32f)
     }
     Box(

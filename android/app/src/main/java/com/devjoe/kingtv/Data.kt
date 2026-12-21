@@ -2,6 +2,7 @@ package com.devjoe.kingtv
 
 import android.content.Context
 import org.json.JSONArray
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -108,7 +109,8 @@ data class Item(
     val seriesId: Int? = null,
 )
 
-data class Category(val name: String, val items: List<Item>)
+/** Categoria. Com [id] ela é "preguiçosa": os itens só são baixados quando o usuário a abre (poupa memória). */
+data class Category(val name: String, val items: List<Item> = emptyList(), val id: String? = null, val kind: Kind? = null)
 
 data class Episode(
     val title: String, val season: Int, val number: Int, val url: String,
@@ -228,42 +230,92 @@ class Xtream(server: String, user: String, pass: String) {
         it.optString("category_id") to (it.optString("category_name").ifBlank { "Sem nome" })
     }
 
-    private fun group(cats: List<Pair<String, String>>, items: List<Pair<String, Item>>): List<Category> {
-        val byCat = items.groupBy({ it.first }, { it.second })
-        val known = cats.map { it.first }.toSet()
-        val result = cats.mapNotNull { (id, name) -> byCat[id]?.let { Category(name, it) } }.toMutableList()
-        val others = items.filter { it.first !in known }.map { it.second }
-        if (others.isNotEmpty()) result += Category("Outros", others)
-        return result
+    /** Lê um array JSON grande em fluxo, guardando só os campos pedidos (poupa memória em box fraca). */
+    private fun streamObjects(action: String, keys: Set<String>, onObject: (Map<String, String>) -> Unit) {
+        val conn = URL("$base/player_api.php?username=$eu&password=$ep&action=$action").openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 20_000
+            conn.readTimeout = 120_000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", USER_AGENT)
+            val code = conn.responseCode
+            if (code == 401 || code == 403) error("Usuário ou senha inválidos.")
+            check(code in 200..299) { "O servidor respondeu HTTP $code." }
+            conn.inputStream.bufferedReader().use { reader ->
+                val jr = android.util.JsonReader(reader)
+                jr.isLenient = true
+                if (jr.peek() != android.util.JsonToken.BEGIN_ARRAY) return
+                jr.beginArray()
+                while (jr.hasNext()) {
+                    if (jr.peek() != android.util.JsonToken.BEGIN_OBJECT) { jr.skipValue(); continue }
+                    val row = HashMap<String, String>(8)
+                    jr.beginObject()
+                    while (jr.hasNext()) {
+                        val name = jr.nextName()
+                        if (name !in keys) { jr.skipValue(); continue }
+                        when (jr.peek()) {
+                            android.util.JsonToken.STRING, android.util.JsonToken.NUMBER -> row[name] = jr.nextString()
+                            android.util.JsonToken.BOOLEAN -> row[name] = jr.nextBoolean().toString()
+                            android.util.JsonToken.NULL -> jr.nextNull()
+                            else -> jr.skipValue()
+                        }
+                    }
+                    jr.endObject()
+                    onObject(row)
+                }
+                jr.endArray()
+            }
+        } finally {
+            conn.disconnect()
+        }
     }
 
+    private fun actionOf(kind: Kind) = when (kind) {
+        Kind.LIVE -> "get_live_streams"
+        Kind.MOVIE -> "get_vod_streams"
+        Kind.SERIES -> "get_series"
+    }
+
+    private fun keysOf(kind: Kind) = when (kind) {
+        Kind.LIVE -> setOf("stream_id", "name", "stream_icon")
+        Kind.MOVIE -> setOf("stream_id", "name", "stream_icon", "container_extension")
+        Kind.SERIES -> setOf("series_id", "name", "cover")
+    }
+
+    private fun toItem(kind: Kind, d: Map<String, String>): Item? = when (kind) {
+        Kind.LIVE -> d["stream_id"].orEmpty().ifBlank { null }?.let { id ->
+            Item("l$id", d["name"].orEmpty().ifBlank { "Canal $id" }, d["stream_icon"].orEmpty().ifBlank { null },
+                "$base/live/$eu/$ep/$id.ts", Kind.LIVE)
+        }
+        Kind.MOVIE -> d["stream_id"].orEmpty().ifBlank { null }?.let { id ->
+            val ext = d["container_extension"].orEmpty().ifBlank { "mp4" }
+            Item("v$id", d["name"].orEmpty().ifBlank { "Filme $id" }, d["stream_icon"].orEmpty().ifBlank { null },
+                "$base/movie/$eu/$ep/$id.$ext", Kind.MOVIE)
+        }
+        Kind.SERIES -> d["series_id"].orEmpty().toIntOrNull()?.let { id ->
+            Item("s$id", d["name"].orEmpty().ifBlank { "Série $id" }, d["cover"].orEmpty().ifBlank { null },
+                null, Kind.SERIES, seriesId = id)
+        }
+    }
+
+    /** Lê os itens em fluxo (de uma categoria ou de todas), um a um, sem guardar a lista inteira. */
+    fun stream(kind: Kind, categoryId: String?, onItem: (Item) -> Unit) {
+        var action = actionOf(kind)
+        if (categoryId != null) action += "&category_id=" + URLEncoder.encode(categoryId, "UTF-8")
+        val keys = keysOf(kind)
+        try {
+            streamObjects(action, keys) { d -> toItem(kind, d)?.let(onItem) }
+        } catch (_: StopStream) {
+        }
+    }
+
+    /** Só as categorias (lista pequena). Os itens vêm depois, por categoria. */
     fun load(): Library {
-        val live = arr(api("get_live_streams")).objects().mapNotNull { d ->
-            val id = d.optString("stream_id").ifBlank { return@mapNotNull null }
-            d.optString("category_id") to Item(
-                "l$id", d.optString("name").ifBlank { "Canal $id" }, d.optString("stream_icon").ifBlank { null },
-                "$base/live/$eu/$ep/$id.ts", Kind.LIVE
-            )
-        }
-        val movies = arr(api("get_vod_streams")).objects().mapNotNull { d ->
-            val id = d.optString("stream_id").ifBlank { return@mapNotNull null }
-            val ext = d.optString("container_extension").ifBlank { "mp4" }
-            d.optString("category_id") to Item(
-                "v$id", d.optString("name").ifBlank { "Filme $id" }, d.optString("stream_icon").ifBlank { null },
-                "$base/movie/$eu/$ep/$id.$ext", Kind.MOVIE
-            )
-        }
-        val series = arr(api("get_series")).objects().mapNotNull { d ->
-            val id = d.optString("series_id").toIntOrNull() ?: return@mapNotNull null
-            d.optString("category_id") to Item(
-                "s$id", d.optString("name").ifBlank { "Série $id" }, d.optString("cover").ifBlank { null },
-                null, Kind.SERIES, seriesId = id
-            )
-        }
+        fun cats(action: String, kind: Kind) = categories(api(action)).map { (id, name) -> Category(name, id = id, kind = kind) }
         return Library(
-            live = group(categories(api("get_live_categories")), live),
-            movies = group(categories(api("get_vod_categories")), movies),
-            series = group(categories(api("get_series_categories")), series),
+            live = cats("get_live_categories", Kind.LIVE),
+            movies = cats("get_vod_categories", Kind.MOVIE),
+            series = cats("get_series_categories", Kind.SERIES),
         )
     }
 
@@ -437,4 +489,64 @@ fun loadSeriesDetail(source: Source, library: Library, item: Item): Pair<Info?, 
 fun loadMovieInfo(source: Source, item: Item): Info? {
     if (!item.id.startsWith("v")) return null
     return xtreamOf(source)?.vodInfo(item.id.substring(1))
+}
+
+
+// ---------------------------------------------------------------- Carga por demanda (baixo consumo de memória)
+
+class StopStream : RuntimeException()
+
+private const val MAX_CATEGORY_ITEMS = 2500
+private val itemCache = object : LinkedHashMap<String, List<Item>>(4, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Item>>?) = size > 2
+}
+
+/** Itens de uma categoria (cache de só 2 categorias). */
+fun loadCategoryItems(source: Source, cat: Category): List<Item> {
+    val id = cat.id ?: return cat.items
+    val key = "${source.server}|${cat.kind}|$id"
+    synchronized(itemCache) { itemCache[key] }?.let { return it }
+    val x = xtreamOf(source) ?: return emptyList()
+    val out = ArrayList<Item>()
+    x.stream(cat.kind ?: Kind.LIVE, id) { if (out.size < MAX_CATEGORY_ITEMS) out += it }
+    synchronized(itemCache) { itemCache[key] = out }
+    return out
+}
+
+/** Primeiros [n] itens das primeiras categorias (vitrine da tela inicial). */
+fun firstItems(source: Source, cats: List<Category>, n: Int): List<Item> {
+    val out = ArrayList<Item>()
+    for (c in cats.take(4)) {
+        out += loadCategoryItems(source, c).take(n - out.size)
+        if (out.size >= n) break
+    }
+    return out
+}
+
+/** Busca lendo em fluxo: guarda só os resultados, nunca a lista inteira. */
+fun searchItems(source: Source, library: Library, query: String, job: kotlinx.coroutines.Job?): List<Item> {
+    val q = query.trim()
+    if (q.length < 2) return emptyList()
+    val limit = 120
+    val all = library.live + library.movies + library.series
+    val out = ArrayList<Item>()
+    if (all.any { it.id != null }) {
+        val x = xtreamOf(source) ?: return emptyList()
+        for (kind in listOf(Kind.LIVE, Kind.MOVIE, Kind.SERIES)) {
+            try {
+                x.stream(kind, null) {
+                    job?.ensureActive()
+                    if (it.name.contains(q, ignoreCase = true)) {
+                        out += it
+                        if (out.size >= limit) throw StopStream()
+                    }
+                }
+            } catch (_: StopStream) {
+            }
+            if (out.size >= limit) break
+        }
+    } else {
+        all.forEach { c -> c.items.filterTo(out) { it.name.contains(q, ignoreCase = true) && out.size < limit } }
+    }
+    return out
 }

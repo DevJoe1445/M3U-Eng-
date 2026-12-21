@@ -105,6 +105,7 @@ class PlayerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Store.init(this)
+        Perf.init(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         index = PlayQueue.index
 
@@ -113,12 +114,21 @@ class PlayerActivity : ComponentActivity() {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(20_000)
             .setReadTimeoutMs(30_000)
-        player = ExoPlayer.Builder(this)
+        val pb = ExoPlayer.Builder(this)
             .setRenderersFactory(DefaultRenderersFactory(this).setEnableDecoderFallback(true))
             .setMediaSourceFactory(DefaultMediaSourceFactory(http))
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
-            .build()
+        if (Perf.low) {
+            // Box com pouca RAM: buffer pequeno para não estourar a memória.
+            pb.setLoadControl(
+                androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(10_000, 25_000, 1_500, 3_000)
+                    .setTargetBufferBytes(12 * 1024 * 1024)
+                    .build()
+            )
+        }
+        player = pb.build()
         playerView = PlayerView(this).apply {
             player = this@PlayerActivity.player
             keepScreenOn = true

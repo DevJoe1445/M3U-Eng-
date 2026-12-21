@@ -54,6 +54,15 @@ import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 
 // Paleta no mesmo estilo do Diamond TV.
+/** Aparelhos com pouca memória (TV box simples): sem zoom animado e sem imagens de fundo grandes. */
+object Perf {
+    var low = false
+    fun init(c: Context) {
+        val am = c.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        low = am.isLowRamDevice || am.memoryClass <= 128
+    }
+}
+
 val Ink = Color(0xFF040209)
 val CardColor = Color(0xFF110B20)
 val Accent = Color(0xFF8D3DF9)
@@ -107,7 +116,7 @@ fun Focusable(
     var focused by remember { mutableStateOf(false) }
     var longFired by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
-        if (focused) grow else 1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+        if (focused && !Perf.low) grow else 1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
         label = "focus-scale"
     )
     val shape = RoundedCornerShape(corner)

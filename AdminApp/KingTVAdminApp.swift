@@ -213,55 +213,72 @@ private struct AdminRootView: View {
     @State private var showAdd = false
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if model.isSignedIn {
-                    TabView {
+        Group {
+            if model.isSignedIn {
+                TabView {
+                    NavigationStack {
                         deviceList
-                            .tabItem { Label("Aparelhos", systemImage: "tv") }
+                            .navigationTitle("Aparelhos")
+                            .toolbar {
+                                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                                    Button("Adicionar MAC") { showAdd = true }
+                                    Button("Atualizar") { Task { await model.loadDevices() } }
+                                }
+                            }
+                    }
+                    .tabItem { Label("Aparelhos", systemImage: "tv") }
+                    NavigationStack {
                         ServicesView(model: model)
-                            .tabItem { Label("Serviços", systemImage: "server.rack") }
+                            .navigationTitle("Serviços")
                     }
-                } else {
+                    .tabItem { Label("Serviços", systemImage: "server.rack") }
+                }
+            } else {
+                NavigationStack {
                     loginForm
+                        .navigationTitle("King TV Admin")
                 }
             }
-            .navigationTitle("King TV Admin")
-            .toolbar {
-                if model.isSignedIn {
-                    Button("Adicionar MAC") { showAdd = true }
-                    Button("Atualizar") { Task { await model.loadDevices() } }
+        }
+        .alert("Adicionar MAC", isPresented: $showAdd) {
+            TextField("AA:BB:CC:DD:EE:FF", text: $newMac)
+                .textInputAutocapitalization(.characters)
+                .autocorrectionDisabled()
+            Button("Cancelar", role: .cancel) { newMac = "" }
+            Button("Adicionar") {
+                let mac = newMac
+                newMac = ""
+                Task {
+                    await model.setAccess(mac: mac, action: "note")
+                    await model.loadDevices()
                 }
             }
-            .alert("Adicionar MAC", isPresented: $showAdd) {
-                TextField("AA:BB:CC:DD:EE:FF", text: $newMac)
-                    .textInputAutocapitalization(.characters)
-                    .autocorrectionDisabled()
-                Button("Cancelar", role: .cancel) { newMac = "" }
-                Button("Adicionar") {
-                    let mac = newMac
-                    newMac = ""
-                    Task {
-                        await model.setAccess(mac: mac, action: "note")
-                        await model.loadDevices()
-                    }
-                }
-            } message: {
-                Text("Cadastre o MAC mostrado na TV para ativá-lo.")
-            }
-            .alert("Não foi possível concluir", isPresented: Binding(
-                get: { model.errorMessage != nil },
-                set: { if !$0 { model.errorMessage = nil } }
-            )) {
-                Button("OK", role: .cancel) { model.errorMessage = nil }
-            } message: {
-                Text(model.errorMessage ?? "")
-            }
+        } message: {
+            Text("Cadastre o MAC mostrado na TV para ativá-lo.")
+        }
+        .alert("Não foi possível concluir", isPresented: Binding(
+            get: { model.errorMessage != nil },
+            set: { if !$0 { model.errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { model.errorMessage = nil }
+        } message: {
+            Text(model.errorMessage ?? "")
         }
     }
 
     private var loginForm: some View {
         Form {
+            Section {
+                HStack {
+                    Spacer()
+                    Image("Logo")
+                        .resizable()
+                        .scaledToFit()
+                        .frame(height: 150)
+                    Spacer()
+                }
+                .listRowBackground(Color.clear)
+            }
             Section("Acesso administrativo") {
                 TextField("E-mail", text: $email)
                     .textInputAutocapitalization(.never)
@@ -402,6 +419,12 @@ private struct ServicesView: View {
 
     var body: some View {
         List {
+            Section {
+                Button { open(nil) } label: {
+                    Label("Cadastrar novo serviço", systemImage: "plus.circle.fill")
+                        .font(.headline)
+                }
+            }
             Section(footer: Text("Estes serviços aparecem no app da TV para o cliente escolher e entrar com usuário e senha.")) {
                 if model.services.isEmpty && !model.isLoading {
                     Text("Nenhum serviço cadastrado.").foregroundStyle(.secondary)
@@ -422,9 +445,6 @@ private struct ServicesView: View {
                     }
                 }
             }
-        }
-        .toolbar {
-            Button("Novo serviço") { open(nil) }
         }
         .refreshable { await model.loadServices() }
         .sheet(isPresented: $showEditor) {

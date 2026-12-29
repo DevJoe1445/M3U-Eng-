@@ -65,6 +65,9 @@ final class Estudio: ObservableObject {
         return URL(string: "\(endereco)/midia/\(c)")
     }
 
+    private struct Ok: Decodable {}
+    private struct Erro: Decodable { let erro: String }
+
     private func pedir<T: Decodable>(_ rota: String, corpo: [String: Any]? = nil) async throws -> T {
         guard let url = URL(string: "\(Self.endereco)/api/\(rota)") else { throw Falha(errorDescription: "Endereço inválido.") }
         var pedido = URLRequest(url: url)
@@ -76,7 +79,6 @@ final class Estudio: ObservableObject {
         }
         let (dados, resposta) = try await Self.sessao.data(for: pedido)
         guard (resposta as? HTTPURLResponse)?.statusCode == 200 else {
-            struct Erro: Decodable { let erro: String }
             throw Falha(errorDescription: (try? JSONDecoder().decode(Erro.self, from: dados))?.erro ?? "O estúdio recusou o pedido.")
         }
         return try JSONDecoder().decode(T.self, from: dados)
@@ -103,7 +105,6 @@ final class Estudio: ObservableObject {
     func detalhe(_ id: String) async throws -> Detalhe { try await pedir("projetos/\(id)") }
     func aoVivo(_ id: String) async throws -> AoVivo { try await pedir("projetos/\(id)/aovivo") }
 
-    private struct Ok: Decodable {}
     func acao(_ id: String, _ nome: String) async throws {
         let _: Ok = try await pedir("projetos/\(id)/\(nome)", corpo: [:])
         await atualizar()

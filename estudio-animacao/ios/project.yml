@@ -1,0 +1,29 @@
+name: NanaBaby
+options:
+  bundleIdPrefix: br.estudio
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  NanaBaby:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Nana Baby
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIRequiresFullScreen: true
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSLocalNetworkUsageDescription: Acessa o painel do estúdio pela sua VPN.
+        NSPhotoLibraryAddUsageDescription: Salva os vídeos prontos nas suas Fotos.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: br.estudio.nanababy
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"

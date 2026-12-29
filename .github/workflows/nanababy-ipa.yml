@@ -1,0 +1,32 @@
+name: IPA Nana Baby (sem assinatura)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [nanababy-ipa]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - name: Compilar
+        working-directory: estudio-animacao/ios
+        run: |
+          xcodegen generate
+          set -o pipefail
+          xcodebuild -project NanaBaby.xcodeproj -scheme NanaBaby -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build > build.log 2>&1 || { grep -E "error:|BUILD FAILED" build.log | head -60; exit 1; }
+          mkdir Payload && cp -R build/Build/Products/Release-iphoneos/NanaBaby.app Payload/
+          zip -qry NanaBaby.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NanaBaby-ipa
+          path: estudio-animacao/ios/NanaBaby.ipa

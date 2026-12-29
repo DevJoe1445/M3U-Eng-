@@ -1,121 +1,85 @@
 import SwiftUI
-import WebKit
+
+extension Color {
+    static let fundo = Color(red: 0.08, green: 0.06, blue: 0.15)
+    static let cartao = Color(red: 0.15, green: 0.12, blue: 0.25)
+    static let rosa = Color(red: 1.0, green: 0.31, blue: 0.60)
+    static let sol = Color(red: 1.0, green: 0.76, blue: 0.20)
+}
 
 @main
 struct NanaBabyApp: App {
-    var body: some Scene { WindowGroup { Inicio().preferredColorScheme(.dark) } }
-}
+    @StateObject private var estudio = Estudio()
+    @Environment(\.scenePhase) private var fase
+    @State private var aba = 0
 
-/// Abre o painel do estúdio. O endereço é digitado no aparelho e fica só nele.
-struct Inicio: View {
-    @AppStorage("endereco") private var endereco = ""
-    @State private var digitado = ""
-    @State private var editando = false
-    @State private var erro: String?
-    @State private var recarga = 0
-
-    var body: some View {
-        if endereco.isEmpty || editando {
-            VStack(spacing: 16) {
-                Text("Nana Baby").font(.largeTitle.bold())
-                Text("Ligue a VPN (Tailscale) e cole o endereço do painel, o mesmo que você usa no navegador.")
-                    .multilineTextAlignment(.center)
-                TextField("http://100.x.x.x:4600", text: $digitado)
-                    .textFieldStyle(.roundedBorder).keyboardType(.URL)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("Entrar") {
-                    var t = digitado.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !t.contains("://") { t = "http://" + t }
-                    if URL(string: t)?.host != nil { endereco = t; editando = false; erro = nil; recarga += 1 }
-                }.buttonStyle(.borderedProminent)
-            }.padding(24).onAppear { digitado = endereco }
-        } else {
-            VStack(spacing: 0) {
-                Painel(url: URL(string: endereco)!, erro: $erro).id(recarga)
-                if let erro {
-                    Text("Não abriu: \(erro). A VPN está ligada e o estúdio está rodando?")
-                        .font(.footnote).padding(8)
+    var body: some Scene {
+        WindowGroup {
+            TabView(selection: $aba) {
+                TelaVideos(criar: { aba = 1 }).tabItem { Label("Vídeos", systemImage: "play.rectangle.fill") }.tag(0)
+                TelaCriar(criado: { aba = 2 }).tabItem { Label("Criar", systemImage: "wand.and.stars") }.tag(1)
+                TelaProducao().tabItem { Label("Produção", systemImage: "film.stack") }.tag(2)
+                    .badge(estudio.projetos.filter(\.ativo).count)
+            }
+            .tint(.rosa)
+            .preferredColorScheme(.dark)
+            .environmentObject(estudio)
+            .task(id: fase) {
+                // Só consulta o estúdio com o app aberto.
+                while fase == .active && !Task.isCancelled {
+                    await estudio.atualizar()
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
                 }
-                HStack {
-                    Button("Recarregar") { erro = nil; recarga += 1 }
-                    Spacer()
-                    Button("Endereço") { editando = true }
-                }.padding(.horizontal, 20).padding(.vertical, 8)
             }
         }
     }
 }
 
-struct Painel: UIViewRepresentable {
-    let url: URL
-    @Binding var erro: String?
-
-    func makeCoordinator() -> Coordenador { Coordenador(self) }
-
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.allowsInlineMediaPlayback = true
-        let web = WKWebView(frame: .zero, configuration: config)
-        web.navigationDelegate = context.coordinator
-        web.uiDelegate = context.coordinator
-        web.allowsBackForwardNavigationGestures = true
-        web.load(URLRequest(url: url))
-        return web
+/// Aviso quando o estúdio não responde; some sozinho quando ele volta.
+struct AvisoConexao: View {
+    @EnvironmentObject private var estudio: Estudio
+    var body: some View {
+        if estudio.conectado == false {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Estúdio desligado", systemImage: "wifi.slash").font(.headline)
+                Text("Ligue o Tailscale no iPhone e o estúdio no Colab. Eu conecto sozinho.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding().background(Color.cartao, in: RoundedRectangle(cornerRadius: 18))
+        } else if estudio.conectado == nil {
+            ProgressView("Conectando ao estúdio").frame(maxWidth: .infinity).padding()
+        }
     }
+}
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+/// Logo do canal, com as cores da capa dos vídeos.
+struct Logo: View {
+    private let cores: [Color] = [.rosa, .orange, .sol, .green, .cyan, .purple, .rosa, .orange]
+    var body: some View {
+        HStack(spacing: 12) {
+            if let nana = UIImage(named: "nana.png") {
+                Image(uiImage: nana).resizable().scaledToFit().frame(height: 118).accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: -8) { palavra("Nana", 0); palavra("Baby", 4) }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .ignore).accessibilityLabel("Nana Baby").accessibilityAddTraits(.isHeader)
+    }
+    private func palavra(_ texto: String, _ inicio: Int) -> Text {
+        texto.enumerated().reduce(Text("")) { $0 + Text(String($1.element)).foregroundColor(cores[inicio + $1.offset]) }
+            .font(.system(size: 50, weight: .black, design: .rounded))
+    }
+}
 
-    final class Coordenador: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
-        let painel: Painel
-        private var destinos: [ObjectIdentifier: URL] = [:]
-        init(_ painel: Painel) { self.painel = painel }
-
-        func webView(_ webView: WKWebView, decidePolicyFor acao: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            decisionHandler(acao.shouldPerformDownload ? .download : .allow)
+struct Capa: View {
+    let caminho: String?
+    var body: some View {
+        Color.cartao.aspectRatio(9 / 16, contentMode: .fit).overlay {
+            AsyncImage(url: Estudio.midia(caminho)) { $0.resizable().scaledToFill() } placeholder: {
+                Image(systemName: "sparkles").font(.largeTitle).foregroundStyle(Color.sol)
+            }
         }
-        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-            download.delegate = self
-        }
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            painel.erro = error.localizedDescription
-        }
-
-        // Baixar um vídeo abre a folha de compartilhar, com "Salvar vídeo".
-        func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
-                      suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-            let destino = FileManager.default.temporaryDirectory.appendingPathComponent(suggestedFilename)
-            try? FileManager.default.removeItem(at: destino)
-            destinos[ObjectIdentifier(download)] = destino
-            completionHandler(destino)
-        }
-        func downloadDidFinish(_ download: WKDownload) {
-            guard let arquivo = destinos.removeValue(forKey: ObjectIdentifier(download)),
-                  let cena = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-                  let raiz = cena.windows.first?.rootViewController else { return }
-            raiz.present(UIActivityViewController(activityItems: [arquivo], applicationActivities: nil), animated: true)
-        }
-        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-            painel.erro = error.localizedDescription
-        }
-
-        // Caixas de confirmação do painel (ex.: antes de apagar).
-        private func mostrar(_ alerta: UIAlertController) {
-            (UIApplication.shared.connectedScenes.first as? UIWindowScene)?
-                .windows.first?.rootViewController?.present(alerta, animated: true)
-        }
-        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
-                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-            let a = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-            a.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
-            mostrar(a)
-        }
-        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
-                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-            let a = UIAlertController(title: nil, message: message, preferredStyle: .alert)
-            a.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in completionHandler(false) })
-            a.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler(true) })
-            mostrar(a)
-        }
+        .clipShape(RoundedRectangle(cornerRadius: 18))
     }
 }

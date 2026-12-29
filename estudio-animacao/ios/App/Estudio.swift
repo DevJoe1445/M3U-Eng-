@@ -1,6 +1,6 @@
 import Foundation
 
-struct Projeto: Decodable, Identifiable, Hashable {
+struct Projeto: Codable, Identifiable, Hashable {
     let id: String
     let titulo: String
     let categoria: String
@@ -12,12 +12,14 @@ struct Projeto: Decodable, Identifiable, Hashable {
     let video: String?
     let capa: String?
     let atualizado: String?
+    let drive: [String: String]?
+    let publicacao: Publicacao?
 
     var pronto: Bool { estado == "concluido" && video != nil }
     var ativo: Bool { estado == "produzindo" || estado == "na_fila" }
 }
 
-struct Publicacao: Decodable {
+struct Publicacao: Codable, Hashable {
     let titulo: String
     let descricao: String
     let hashtags: String
@@ -36,6 +38,7 @@ struct Opcoes: Decodable {
     let duracoes: [Int]
     let roupas: [String: String]
     let etapas: [[String]]
+    let catalogo: String?
     func nomeDaEtapa(_ chave: String?) -> String { etapas.first { $0.first == chave }?.last ?? "Preparando" }
 }
 
@@ -82,6 +85,7 @@ final class Estudio: ObservableObject {
         do {
             if opcoes == nil { opcoes = try await pedir("opcoes") }
             projetos = try await pedir("projetos")
+            if let c = opcoes?.catalogo { UserDefaults.standard.set(c, forKey: "catalogo") }
             conectado = true
             parada = 0
         } catch {
@@ -92,8 +96,20 @@ final class Estudio: ObservableObject {
             let atual = Self.enderecos.firstIndex(of: Self.endereco) ?? 0
             Self.endereco = Self.enderecos[(atual + 1) % Self.enderecos.count]
             opcoes = nil
-            if parada >= Self.enderecos.count { conectado = false }
+            if parada >= Self.enderecos.count { conectado = false; await lerCatalogo() }
         }
+    }
+
+    private static func noDrive(_ id: String) -> URL? {
+        URL(string: "https://drive.usercontent.google.com/download?id=\(id)&export=download&confirm=t")
+    }
+
+    /// Com o Colab desligado, a lista dos vídeos prontos vem do próprio Drive.
+    private func lerCatalogo() async {
+        guard projetos.isEmpty, let id = UserDefaults.standard.string(forKey: "catalogo"), let url = Self.noDrive(id),
+              let (dados, _) = try? await Self.sessao.data(from: url),
+              let lista = try? JSONDecoder().decode([Projeto].self, from: dados) else { return }
+        projetos = lista
     }
 
     func detalhe(_ id: String) async throws -> Detalhe { try await pedir("projetos/\(id)") }
@@ -123,6 +139,27 @@ final class Estudio: ObservableObject {
         let versao = (projeto.atualizado ?? "").filter { $0.isNumber }
         let destino = Self.guardados.appendingPathComponent("\(projeto.id)-\(versao)-\(tipo).\(tipo == "capa" ? "jpg" : "mp4")")
         if FileManager.default.fileExists(atPath: destino.path) { return destino }
+        // Sair da tela não joga fora o que já chegou: quem voltar acompanha o mesmo download.
+        let chave = destino.lastPathComponent
+        ouvintes[chave, default: []].append(progresso)
+        if let t = tarefas[chave] { return try await t.value }
+        let t = Task { try await receber(projeto, tipo, destino, chave) }
+        tarefas[chave] = t
+        defer { tarefas[chave] = nil; ouvintes[chave] = nil }
+        return try await t.value
+    }
+
+    private var tarefas: [String: Task<URL, Error>] = [:]
+    private var ouvintes: [String: [@Sendable (Double) -> Void]] = [:]
+    private func avisar(_ chave: String, _ p: Double) { ouvintes[chave]?.forEach { $0(p) } }
+
+    /// Direto do Google Drive; pela VPN só enquanto o arquivo ainda não chegou lá.
+    private func receber(_ projeto: Projeto, _ tipo: String, _ destino: URL, _ chave: String) async throws -> URL {
+        let progresso: @Sendable (Double) -> Void = { p in Task { @MainActor [weak self] in self?.avisar(chave, p) } }
+        if let id = projeto.drive?[tipo], let url = Self.noDrive(id) {
+            do { try await Baixador.baixar(url, para: destino, progresso: progresso); return destino }
+            catch { if conectado != true { throw error is Baixador.Fechado ? Falha(errorDescription: "O vídeo ainda está fechado no Google Drive.") : error } }
+        }
         guard let url = URL(string: "\(Self.endereco)/leve/\(projeto.id)/\(tipo)") else { throw Falha(errorDescription: "Endereço inválido.") }
         try await Baixador.baixar(url, para: destino, progresso: progresso)
         return destino

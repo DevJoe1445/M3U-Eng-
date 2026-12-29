@@ -13,8 +13,8 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Nana Baby
-        CFBundleShortVersionString: "2.1"
-        CFBundleVersion: "3"
+        CFBundleShortVersionString: "2.2"
+        CFBundleVersion: "4"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIRequiresFullScreen: true

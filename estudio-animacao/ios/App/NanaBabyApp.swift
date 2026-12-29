@@ -42,7 +42,7 @@ struct AvisoConexao: View {
         if estudio.conectado == false {
             VStack(alignment: .leading, spacing: 4) {
                 Label("Estúdio desligado", systemImage: "wifi.slash").font(.headline)
-                Text("Ligue o Tailscale no iPhone e o estúdio no Colab. Eu conecto sozinho.")
+                Text("Os vídeos prontos continuam aqui. Para criar outros, ligue o Tailscale no iPhone e o estúdio no Colab.")
                     .font(.subheadline).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

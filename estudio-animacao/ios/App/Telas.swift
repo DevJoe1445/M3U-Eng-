@@ -113,8 +113,9 @@ struct TelaVideo: View {
         .background(Color.fundo)
         .navigationTitle(projeto.titulo).navigationBarTitleDisplayMode(.inline)
         .task {
-            publicacao = try? await estudio.detalhe(projeto.id).publicacao
+            async let textos = estudio.detalhe(projeto.id).publicacao
             await carregar()
+            publicacao = (try? await textos) ?? projeto.publicacao
         }
         .onDisappear { player?.pause() }
         .sheet(item: $compartilhar) { Folha(url: $0.url) }

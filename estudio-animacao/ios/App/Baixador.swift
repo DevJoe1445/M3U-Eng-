@@ -8,6 +8,8 @@ enum Baixador {
 
     struct Falha: LocalizedError { let errorDescription: String? }
 
+    struct Fechado: Error {}
+
     static let sessao: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 60
@@ -26,6 +28,8 @@ enum Baixador {
                 pedido.setValue("bytes=\(inicio)-\(fim)", forHTTPHeaderField: "Range")
                 let (dados, r) = try await sessao.data(for: pedido)
                 guard let http = r as? HTTPURLResponse else { continue }
+                // O Google responde uma página, e não o vídeo, quando o arquivo está fechado: não adianta insistir.
+                if http.mimeType == "text/html" { throw Fechado() }
                 if http.statusCode == 200 { return (dados, dados.count) }
                 guard http.statusCode == 206, let faixa = http.value(forHTTPHeaderField: "Content-Range"),
                       let total = Int(faixa.split(separator: "/").last ?? "") else {
@@ -33,7 +37,7 @@ enum Baixador {
                 }
                 guard dados.count == min(fim, total - 1) - inicio + 1 else { ultimo = Falha(errorDescription: "Pedaço incompleto."); continue }
                 return (dados, total)
-            } catch is CancellationError { throw CancellationError() } catch { ultimo = error }
+            } catch is CancellationError { throw CancellationError() } catch let e as Fechado { throw e } catch { ultimo = error }
         }
         throw ultimo
     }

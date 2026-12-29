@@ -24,7 +24,7 @@ struct TelaVideos: View {
                         ForEach(prontos) { p in
                             NavigationLink(value: p) {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    Capa(caminho: p.capa)
+                                    Capa(projeto: p)
                                     Text(p.titulo).font(.subheadline.bold()).lineLimit(2).multilineTextAlignment(.leading)
                                     Text("\(p.duracao) segundos").font(.caption).foregroundStyle(.secondary)
                                 }
@@ -47,21 +47,42 @@ struct TelaVideo: View {
     let projeto: Projeto
     @State private var player: AVPlayer?
     @State private var publicacao: Publicacao?
-    @State private var baixando = false
+    @State private var carregado = 0.0
+    @State private var falhou = false
+    @State private var baixado: Double?
     @State private var aviso: String?
     @State private var compartilhar: Arquivo?
     struct Arquivo: Identifiable { let id = UUID(); let url: URL }
 
+    private var baixando: Bool { baixado != nil }
+
+    @ViewBuilder private var tela: some View {
+        if let player { VideoPlayer(player: player) } else {
+            ZStack {
+                Capa(projeto: projeto)
+                Color.black.opacity(0.55)
+                if falhou {
+                    Button("Tentar de novo") { Task { await carregar() } }.buttonStyle(.borderedProminent)
+                } else {
+                    VStack(spacing: 10) {
+                        ProgressView(value: min(carregado, 1)).tint(.sol).frame(width: 170)
+                        Text("Carregando \(Int(carregado * 100))%").font(.headline)
+                    }
+                }
+            }
+        }
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                VideoPlayer(player: player)
+                tela
                     .aspectRatio(9 / 16, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 20))
                     .frame(maxHeight: 560)
 
                 Button { Task { await salvar() } } label: {
-                    Label(baixando ? "Baixando" : "Salvar nas Fotos", systemImage: "arrow.down.circle.fill")
+                    Label(baixado.map { "Baixando \(Int($0 * 100))%" } ?? "Salvar nas Fotos", systemImage: "arrow.down.circle.fill")
                         .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 8)
                 }.buttonStyle(.borderedProminent).disabled(baixando)
 
@@ -92,11 +113,8 @@ struct TelaVideo: View {
         .background(Color.fundo)
         .navigationTitle(projeto.titulo).navigationBarTitleDisplayMode(.inline)
         .task {
-            if player == nil, let url = Estudio.midia(projeto.video) {
-                try? AVAudioSession.sharedInstance().setCategory(.playback)
-                player = AVPlayer(url: url)
-            }
             publicacao = try? await estudio.detalhe(projeto.id).publicacao
+            await carregar()
         }
         .onDisappear { player?.pause() }
         .sheet(item: $compartilhar) { Folha(url: $0.url) }
@@ -114,10 +132,32 @@ struct TelaVideo: View {
         }
     }
 
-    private func salvar() async {
-        baixando = true; defer { baixando = false }
+    private func carregar() async {
+        guard player == nil else { return }
+        falhou = false
         do {
-            let arquivo = try await estudio.baixar(projeto)
+            let arquivo = try await estudio.arquivo(projeto, "ver") { p in Task { @MainActor in carregado = max(carregado, p) } }
+            try? AVAudioSession.sharedInstance().setCategory(.playback)
+            let novo = AVPlayer(url: arquivo)
+            player = novo
+            novo.play()
+        } catch { if !Task.isCancelled { falhou = true } }
+    }
+
+    /// Versão em 1080p, com o nome do vídeo.
+    private func receber() async throws -> URL {
+        baixado = 0; defer { baixado = nil }
+        let arquivo = try await estudio.arquivo(projeto, "baixar") { p in Task { @MainActor in if let b = baixado { baixado = max(b, p) } } }
+        let nome = projeto.titulo.replacingOccurrences(of: "/", with: "-")
+        let copia = FileManager.default.temporaryDirectory.appendingPathComponent("\(nome).mp4")
+        try? FileManager.default.removeItem(at: copia)
+        try FileManager.default.copyItem(at: arquivo, to: copia)
+        return copia
+    }
+
+    private func salvar() async {
+        do {
+            let arquivo = try await receber()
             let permissao = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard permissao == .authorized || permissao == .limited else {
                 aviso = "Libere o acesso às Fotos em Ajustes, Nana Baby."; return
@@ -131,8 +171,7 @@ struct TelaVideo: View {
     }
 
     private func enviar() async {
-        baixando = true; defer { baixando = false }
-        do { compartilhar = Arquivo(url: try await estudio.baixar(projeto)) } catch { aviso = error.localizedDescription }
+        do { compartilhar = Arquivo(url: try await receber()) } catch { aviso = error.localizedDescription }
     }
 
     private func refazer() async {
@@ -253,7 +292,7 @@ struct CartaoProducao: View {
     @EnvironmentObject private var estudio: Estudio
     let projeto: Projeto
     @Binding var erro: String?
-    @State private var quadro: URL?
+    @State private var quadro: UIImage?
 
     private var situacao: String {
         switch projeto.estado {
@@ -268,7 +307,7 @@ struct CartaoProducao: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if projeto.estado == "produzindo", let quadro {
-                AsyncImage(url: quadro) { $0.resizable().scaledToFit() } placeholder: { Color.clear.frame(height: 1) }
+                Image(uiImage: quadro).resizable().scaledToFit()
                     .frame(maxWidth: .infinity).frame(maxHeight: 340).clipShape(RoundedRectangle(cornerRadius: 14))
             }
             HStack(alignment: .top) {
@@ -287,8 +326,8 @@ struct CartaoProducao: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding().background(Color.cartao, in: RoundedRectangle(cornerRadius: 20))
         .task(id: projeto.progresso) {
-            guard projeto.estado == "produzindo", let v = try? await estudio.aoVivo(projeto.id), let u = v.url else { return }
-            quadro = URL(string: Estudio.endereco + u)
+            guard projeto.estado == "produzindo", let d = await estudio.quadro(projeto.id), let i = UIImage(data: d) else { return }
+            quadro = i
         }
     }
 

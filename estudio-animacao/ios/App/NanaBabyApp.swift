@@ -73,13 +73,19 @@ struct Logo: View {
 }
 
 struct Capa: View {
-    let caminho: String?
+    @EnvironmentObject private var estudio: Estudio
+    let projeto: Projeto
+    @State private var imagem: UIImage?
     var body: some View {
         Color.cartao.aspectRatio(9 / 16, contentMode: .fit).overlay {
-            AsyncImage(url: Estudio.midia(caminho)) { $0.resizable().scaledToFill() } placeholder: {
-                Image(systemName: "sparkles").font(.largeTitle).foregroundStyle(Color.sol)
-            }
+            if let imagem { Image(uiImage: imagem).resizable().scaledToFill() } else { ProgressView() }
         }
         .clipShape(RoundedRectangle(cornerRadius: 18))
+        .task(id: projeto.atualizado) {
+            while imagem == nil && !Task.isCancelled {
+                if let u = try? await estudio.arquivo(projeto, "capa") { imagem = UIImage(contentsOfFile: u.path) }
+                if imagem == nil { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+            }
+        }
     }
 }

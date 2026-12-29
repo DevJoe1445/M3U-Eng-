@@ -11,6 +11,7 @@ struct Projeto: Decodable, Identifiable, Hashable {
     let erro: String?
     let video: String?
     let capa: String?
+    let atualizado: String?
 
     var pronto: Bool { estado == "concluido" && video != nil }
     var ativo: Bool { estado == "produzindo" || estado == "na_fila" }
@@ -29,8 +30,6 @@ struct Detalhe: Decodable {
     let logs: [Registro]
 }
 
-struct AoVivo: Decodable { let url: String?; let cena: Int? }
-
 struct Opcoes: Decodable {
     struct Categoria: Decodable { let nome: String }
     let categorias: [String: Categoria]
@@ -45,7 +44,7 @@ struct Falha: LocalizedError { let errorDescription: String? }
 /// Conversa com o estúdio pela VPN. Os nomes abaixo só existem dentro da rede Tailscale do dono.
 @MainActor
 final class Estudio: ObservableObject {
-    private static let enderecos = ["http://nana-estudio:4600", "http://nana-pc:4600"]
+    private static let enderecos = ["http://nana-estudio:4600"]
     private(set) static var endereco = enderecos[0]
 
     @Published var projetos: [Projeto] = []
@@ -55,15 +54,10 @@ final class Estudio: ObservableObject {
 
     private static let sessao: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 10
+        c.timeoutIntervalForRequest = 20
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: c)
     }()
-
-    static func midia(_ caminho: String?) -> URL? {
-        guard let caminho, let c = caminho.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
-        return URL(string: "\(endereco)/midia/\(c)")
-    }
 
     private struct Ok: Decodable {}
     private struct Erro: Decodable { let erro: String }
@@ -103,7 +97,6 @@ final class Estudio: ObservableObject {
     }
 
     func detalhe(_ id: String) async throws -> Detalhe { try await pedir("projetos/\(id)") }
-    func aoVivo(_ id: String) async throws -> AoVivo { try await pedir("projetos/\(id)/aovivo") }
 
     func acao(_ id: String, _ nome: String) async throws {
         let _: Ok = try await pedir("projetos/\(id)/\(nome)", corpo: [:])
@@ -118,15 +111,27 @@ final class Estudio: ObservableObject {
         await atualizar()
     }
 
-    /// Baixa o MP4 para um arquivo temporário com o nome do vídeo.
-    func baixar(_ projeto: Projeto) async throws -> URL {
-        guard let url = Self.midia(projeto.video) else { throw Falha(errorDescription: "Este vídeo ainda não está pronto.") }
-        let (temporario, resposta) = try await Self.sessao.download(from: url)
-        guard (resposta as? HTTPURLResponse)?.statusCode == 200 else { throw Falha(errorDescription: "Não consegui baixar o vídeo.") }
-        let nome = projeto.titulo.replacingOccurrences(of: "/", with: "-")
-        let destino = FileManager.default.temporaryDirectory.appendingPathComponent("\(nome).mp4")
-        try? FileManager.default.removeItem(at: destino)
-        try FileManager.default.moveItem(at: temporario, to: destino)
+    /// Pasta de arquivos já recebidos: o mesmo vídeo não é baixado duas vezes.
+    private static let guardados: URL = {
+        let pasta = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("nana", isDirectory: true)
+        try? FileManager.default.createDirectory(at: pasta, withIntermediateDirectories: true)
+        return pasta
+    }()
+
+    /// tipo: "ver" (leve, para assistir), "baixar" (1080p) ou "capa".
+    func arquivo(_ projeto: Projeto, _ tipo: String, progresso: @escaping @Sendable (Double) -> Void = { _ in }) async throws -> URL {
+        let versao = (projeto.atualizado ?? "").filter { $0.isNumber }
+        let destino = Self.guardados.appendingPathComponent("\(projeto.id)-\(versao)-\(tipo).\(tipo == "capa" ? "jpg" : "mp4")")
+        if FileManager.default.fileExists(atPath: destino.path) { return destino }
+        guard let url = URL(string: "\(Self.endereco)/leve/\(projeto.id)/\(tipo)") else { throw Falha(errorDescription: "Endereço inválido.") }
+        try await Baixador.baixar(url, para: destino, progresso: progresso)
         return destino
+    }
+
+    /// Imagem atual da produção, em tamanho pequeno.
+    func quadro(_ id: String) async -> Data? {
+        guard let url = URL(string: "\(Self.endereco)/leve/\(id)/quadro"),
+              let (dados, r) = try? await Baixador.sessao.data(from: url), (r as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return dados
     }
 }

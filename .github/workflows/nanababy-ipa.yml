@@ -14,6 +14,14 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Testar o download em rede ruim
+        working-directory: estudio-animacao/ios
+        timeout-minutes: 4
+        run: |
+          swiftc -parse-as-library -typecheck App/Baixador.swift
+          swiftc App/Baixador.swift teste/main.swift -o /tmp/teste
+          node teste/rede-ruim.mjs & sleep 2
+          /tmp/teste
       - run: brew install xcodegen
       - name: Compilar
         working-directory: estudio-animacao/ios
